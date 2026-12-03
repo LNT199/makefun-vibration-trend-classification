@@ -889,6 +889,58 @@ def remove_sparse_cycles(times, values):
     return result
 
 
+def remove_additive_cycle(times, values):
+    """Remove a cycle whose amplitude is constant in absolute terms.
+
+    The log-domain cycle removal only catches cycles whose amplitude
+    scales with the level (constant in relative terms).  A vibration
+    cycle can instead have a constant absolute amplitude: it is
+    invisible in log space when the level rises, because the same
+    absolute swing is a smaller fraction of a larger level.  This
+    tries the same half-agreement test on the linear-scale values,
+    and subtracts the fitted sinusoid there, returning the result in
+    log space.  Returns the input list itself when nothing is
+    removed, so callers can tell by identity whether it applied.
+    """
+    count = len(times)
+    if not 48 <= count <= 1800:
+        return values
+    split = bisect.bisect_left(times, (times[0] + times[-1]) / 2)
+    if min(split, count - split) < 24:
+        return values
+    peak = max(values)
+    raw = [10 ** (value - peak) for value in values]
+    for period in (1.0, 7.0):
+        if times[-1] - times[0] < 6 * period:
+            continue
+        first_fit = fit_blocked_sinusoid(times[:split], raw[:split], period)
+        second_fit = fit_blocked_sinusoid(times[split:], raw[split:], period)
+        if first_fit is None or second_fit is None:
+            continue
+        first_amp = math.hypot(*first_fit)
+        second_amp = math.hypot(*second_fit)
+        if min(first_amp, second_amp) < 0.05 * median_of(raw):
+            continue
+        if not 0.78 <= first_amp / second_amp <= 1.28:
+            continue
+        if sum(first * second for first, second in zip(first_fit, second_fit)) < 0.96 * first_amp * second_amp:
+            continue
+        whole_fit = fit_blocked_sinusoid(times, raw, period)
+        if whole_fit is None:
+            continue
+        angular = 2 * math.pi / period
+        adjusted = [
+            value - whole_fit[0] * math.cos(angular * moment) - whole_fit[1] * math.sin(angular * moment)
+            for moment, value in zip(times, raw)
+        ]
+        if min(adjusted) <= 0:
+            continue
+        candidate = [math.log10(value) + peak for value in adjusted]
+        if estimate_noise_level(candidate) < 0.60 * estimate_noise_level(values):
+            return candidate
+    return values
+
+
 def remove_seasonal_phase_pattern(times, values):
     """Remove a repeating phase pattern within each day or week.
 
@@ -2442,15 +2494,17 @@ def is_only_mild_drift(values, model):
 def find_short_isolated_spike(times, values, off_intervals):
     """Find a single short spike in a long series.
 
-    Only applies to series of at least 60 readings spanning at least
-    300 days.  There must be exactly one run of at least three readings
-    above a high threshold, sitting away from both ends, lasting only a
-    small fraction of the series, with the readings before and after it
-    back at the same stable baseline.  Returns the spike onset or None.
+    Only applies to series of at least 20 readings.  Long series
+    (spanning at least 300 days) need at least 60 readings, because a
+    short excursion in a dense series is more likely to be noise.
+    There must be exactly one run of at least three readings above a
+    high threshold, sitting away from both ends, lasting only a small
+    fraction of the series, with the readings before and after it back
+    at the same stable baseline.  Returns the spike onset or None.
     """
     count = len(times)
     span = times[-1] - times[0]
-    if count < 60 or span < 300:
+    if count < 20 or (span >= 300 and count < 60):
         return None
     baseline = median_of(values)
     sigma = max(0.009, robust_spread(values, baseline))
@@ -2465,7 +2519,16 @@ def find_short_isolated_spike(times, values, off_intervals):
     start, end = elevated[0]
     if start < 5 or end > count - 5:
         return None
-    if times[end - 1] - times[start] > min(0.04 * span, max(2.0, 3.0 * span / MAX_TIME_BINS)):
+    duration_limit = min(0.04 * span, max(2.0, 3.0 * span / MAX_TIME_BINS))
+    if span < 300:
+        # A short series has less room to show a spike, so allow a
+        # longer fraction of the span -- but demand a compact event
+        # (at most eight readings) with a strong amplitude, so a
+        # broad hump or a weak wobble still does not qualify.
+        duration_limit = 0.12 * span
+        if end - start > 8 or median_of(values[start:end]) - baseline < max(0.20, 8 * sigma):
+            return None
+    if times[end - 1] - times[start] > duration_limit:
         return None
     amplitude = median_of(values[start:end]) - baseline
     before = values[max(0, start - 15):start]
@@ -2480,6 +2543,220 @@ def find_short_isolated_spike(times, values, off_intervals):
     if any(times[start - 1] <= first <= second <= times[start] for first, second in off_intervals):
         return None
     return snap_onset_after_gap(times, (times[start - 1] + times[start]) / 2, off_intervals)
+
+
+def fit_settled_ramp(times, values, noise):
+    """Fit a finite upward ramp between two observed stable levels.
+
+    A rise that climbs from one flat level to another and then stays
+    flat is a step, not a sustained rise: the change is the ramp
+    itself, and its start is the onset.  The ramp is fitted on the
+    original (linear) value scale, where a steady climb is a straight
+    line, and accepted only when the two end levels are tight, the
+    ramp occupies a sensible fraction of the series, the residuals are
+    small, and the tail after the ramp is flat.  Returns
+    ``(start, end, amplitude)`` or None.
+    """
+    count = len(times)
+    if count < 24 or count > 1600:
+        return None
+    span = times[-1] - times[0]
+    head = max(5, count // 6)
+    low = median_of(values[:head])
+    high = median_of(values[-head:])
+    amplitude = high - low
+    if amplitude < max(0.10, 8 * noise):
+        return None
+    if max(robust_spread(values[:head], low), robust_spread(values[-head:], high)) > 0.10 * amplitude:
+        return None
+    first = bisect.bisect_left(times, times[0] + 0.08 * span)
+    middle = [
+        index for index in range(first, count - head + 1)
+        if low + 0.15 * amplitude < values[index] < high - 0.15 * amplitude
+    ]
+    if len(middle) < 5:
+        return None
+    xs = [times[index] for index in middle]
+    raw = [10 ** (values[index] - low) for index in middle]
+    mean_x = sum(xs) / len(xs)
+    mean_v = sum(raw) / len(raw)
+    denom = sum((x - mean_x) ** 2 for x in xs)
+    if denom <= 0:
+        return None
+    slope = sum((x - mean_x) * (v - mean_v) for x, v in zip(xs, raw)) / denom
+    if slope <= 0:
+        return None
+    start = mean_x + (1 - mean_v) / slope
+    end = mean_x + (10 ** amplitude - mean_v) / slope
+    if not times[0] + 0.10 * span <= start < end <= times[-1] - 0.18 * span:
+        return None
+    if not 0.06 * span <= end - start <= 0.65 * span:
+        return None
+    left = bisect.bisect_left(times, start)
+    right = bisect.bisect_right(times, end)
+    if left < 5 or count - right < 6 or right - left < 5:
+        return None
+    tolerance = max(0.023, 3 * noise, 0.09 * amplitude)
+    residuals = [
+        abs(value - low - math.log10(1 + (10 ** amplitude - 1) * max(0.0, min(1.0, (moment - start) / (end - start)))))
+        for moment, value in zip(times, values)
+    ]
+    if median_of(residuals) > 0.65 * tolerance or sum(item <= tolerance for item in residuals) < 0.90 * count:
+        return None
+    if abs(ordinary_least_squares_trend(times[right:], values[right:])[0]) > max(0.025, 0.12 * amplitude):
+        return None
+    return start, end, amplitude
+
+
+def find_first_settled_stage(times, values, noise):
+    """Detect an intermediate plateau before a later distinct increase.
+
+    A two-stage rise climbs to a plateau, rests, then climbs again.
+    The onset that matters is the start of the FIRST climb, not the
+    second.  Each candidate cut of the series is tested for a settled
+    ramp; the first one whose later part rises clearly above its end
+    level wins.  Returns the onset time or None.
+    """
+    count = len(times)
+    if not 35 <= count <= 1600 or noise > 0.025:
+        return None
+    span = times[-1] - times[0]
+    for fraction in (0.45, 0.55, 0.65, 0.75):
+        cut = bisect.bisect_right(times, times[0] + fraction * span)
+        if cut < 24 or count - cut < 8:
+            continue
+        stage = fit_settled_ramp(times[:cut], values[:cut], noise)
+        if stage is None:
+            continue
+        start, _, amplitude = stage
+        tail = max(5, count // 6)
+        later = median_of(values[-tail:])
+        before = median_of(values[cut - max(5, cut // 6):cut])
+        if later - before >= max(0.075, 0.45 * amplitude, 5 * noise):
+            return start
+    return None
+
+
+def sparse_linear_onset(times, values, model, noise, current_onset):
+    """With few samples, prefer a simpler raw-linear hinge onset.
+
+    A flexible power curve can overfit a sparsely sampled rise and
+    pull the onset far too early.  When the series is short, the
+    fitted shape is near-linear, and the noise is non-trivial, a plain
+    hinge fitted on the raw (linear) scale is tried over a grid plus a
+    ternary refinement.  It is accepted only when its fit is
+    statistically indistinguishable from the power curve's fit and the
+    segment before the new onset is flat.  Returns the new onset or
+    the current one.
+    """
+    count = len(times)
+    if not 18 <= count <= 40 or model[1] != 'rise':
+        return current_onset
+    if not 0.5 <= model[4] <= 1.0:
+        return current_onset
+    if noise < 0.012 or model[6] < 0.12:
+        return current_onset
+    span = times[-1] - times[0]
+    gaps = [later - earlier for earlier, later in zip(times, times[1:])]
+    if median_of(gaps) < 2:
+        return current_onset
+    weights = [1.0] * count
+    centre = median_of(values)
+    raw = [10 ** (value - centre) for value in values]
+    inverse = [1 / max(value * value, 1e-24) for value in raw]
+
+    def hinge_loss(onset):
+        if not times[0] <= onset < times[-1]:
+            return float('inf')
+        design = build_model_vector(times, 'rise', onset, shape=1.0)
+        fitted = fit_log_space_line(values, weights, design, noise, raw, inverse)
+        return fitted if fitted is not None else float('inf')
+
+    grid = [times[0] + span * step / 48 for step in range(43)]
+    best = min(grid, key=hinge_loss)
+    low = max(times[0], best - span / 48)
+    high = min(times[-1] - 1e-9, best + span / 48)
+    for _ in range(18):
+        third = (high - low) / 3
+        left_point = low + third
+        right_point = high - third
+        if hinge_loss(left_point) < hinge_loss(right_point):
+            high = right_point
+        else:
+            low = left_point
+    best = (low + high) / 2
+    split = bisect.bisect_left(times, best)
+    if split < 5 or count - split < 8:
+        return current_onset
+    power_design = build_model_vector(times, 'rise', model[2], shape=model[4])
+    power_fit = fit_weighted_line(values, weights, power_design, noise)
+    if power_fit is None or hinge_loss(best) > power_fit[0] + noise * noise * math.log(count):
+        return current_onset
+    if robust_spread(values[:split], median_of(values[:split])) > max(0.04, 1.5 * noise):
+        return current_onset
+    return best
+
+
+def find_recurring_spike_onset(times, values, off_intervals):
+    """Find the onset of a new, isolated high state.
+
+    A spike that sits on top of a level the series already visits
+    repeatedly is not a fresh excursion: the high state is a
+    recurring operating level, and the real event is the first visit
+    to a NEW level above all the recurring ones.  The values are
+    clustered into two to four bands by their largest gaps; when the
+    top band occurs in exactly one run, with every lower band present
+    both before and after it, the onset is the start of that run.
+    Returns the gap-snapped onset or None.
+    """
+    count = len(times)
+    if count < 30:
+        return None
+    ordered = sorted(values)
+    cuts = heapq.nlargest(
+        4,
+        (index for index in range(max(4, count // 30), count - 2) if ordered[index] - ordered[index - 1] >= 0.035),
+        key=lambda index: ordered[index] - ordered[index - 1],
+    )
+    if len(cuts) < 2:
+        return None
+    for band_count in (4, 3, 2):
+        if len(cuts) < band_count - 1:
+            continue
+        edges = [0] + sorted(cuts[:band_count - 1]) + [count]
+        groups = [ordered[low:high] for low, high in zip(edges, edges[1:])]
+        if any(len(group) < 3 for group in groups):
+            continue
+        centres = [median_of(group) for group in groups]
+        if any(
+            upper - lower < max(0.06, 5 * max(robust_spread(first, lower), robust_spread(second, upper)))
+            for lower, upper, first, second in zip(centres, centres[1:], groups, groups[1:])
+        ):
+            continue
+        if centres[-1] - centres[-2] < 0.10:
+            continue
+        thresholds = [(ordered[cut - 1] + ordered[cut]) / 2 for cut in edges[1:-1]]
+        states = [bisect.bisect_right(thresholds, value) for value in values]
+        segments = list(consecutive_segments(states))
+        top = band_count - 1
+        events = [(start, end) for start, end, flag in segments if flag == top]
+        if len(events) != 1:
+            continue
+        start, end = events[0]
+        if start < 6 or end > count - 6 or end - start < 3 or end - start > 0.18 * count:
+            continue
+        if any(
+            sum(flag == level and finish - begin >= 3 for begin, finish, flag in segments if finish <= start) < 1
+            or sum(flag == level and finish - begin >= 3 for begin, finish, flag in segments if begin >= end) < 1
+            for level in range(top)
+        ):
+            continue
+        if sum(flag != top and finish - begin >= 3 for begin, finish, flag in segments) < 2 * top + 2:
+            continue
+        if any(times[start - 1] <= first <= second <= times[start] for first, second in off_intervals):
+            continue
+        return snap_onset_after_gap(times, (times[start - 1] + times[start]) / 2, off_intervals)
+    return None
 
 
 def classify_vibration_series(timestamps, values):
@@ -2538,6 +2815,11 @@ def classify_vibration_series(timestamps, values):
 
     cleaned = remove_isolated_glitches(active_values)
     cycle_removed = remove_sparse_cycles(active_times, active_values)
+    if cycle_removed is active_values:
+        # The log-domain detector only sees cycles whose amplitude
+        # scales with the level.  Try the absolute-amplitude variant
+        # before falling back to level normalisation.
+        cycle_removed = remove_additive_cycle(active_times, active_values)
     if cycle_removed is not active_values:
         cleaned = remove_isolated_glitches(cycle_removed)
     else:
@@ -2610,8 +2892,26 @@ def classify_vibration_series(timestamps, values):
         final_onset = onset
     else:
         final_onset = refine_onset(active_times, cleaned, model, noise, off_intervals)
+    if kind in ('rise', 'two'):
+        # A rise that settles onto a plateau is a step, and a
+        # two-stage rise starts at its first climb.  A sparse rise
+        # may need a simpler linear hinge instead of the power curve.
+        settled = fit_settled_ramp(active_times, cleaned, noise)
+        if settled is not None:
+            return 'step_stable', float(min(times[-1], max(times[0], settled[0])))
+        first_stage = find_first_settled_stage(active_times, cleaned, noise)
+        if first_stage is not None:
+            final_onset = first_stage
+        else:
+            final_onset = sparse_linear_onset(active_times, cleaned, model, noise, final_onset)
     if kind in ('step', 'box'):
         final_onset = snap_onset_after_gap(active_times, final_onset, off_intervals)
+    if kind in ('box', 'pulse'):
+        # The fitted spike may sit on a level the series already
+        # visits often.  A genuinely new high state has its own onset.
+        local = find_recurring_spike_onset(active_times, active_values, off_intervals)
+        if local is not None:
+            final_onset = local
     return label, float(min(times[-1], max(times[0], final_onset)))
 
 
