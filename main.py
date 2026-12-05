@@ -2906,6 +2906,78 @@ def has_confirmed_pre_onset(times, onset):
     return split >= 6 and times[split - 1] - times[0] >= 10.0
 
 
+def is_recurring_spike_artifact(times, values, onset, end, noise):
+    """Decide whether a spike is a recurring artifact of a cyclic
+    series rather than a genuine new excursion.
+
+    ``values`` is the series with recurring operating levels collapsed
+    onto one baseline but WITHOUT despiking, so the small recurring
+    bumps that despiking removed are still present as pre-onset
+    history.  The baseline is the median of the readings before the
+    onset.  The event is the run of readings rising above half its
+    own peak, taken from the fitted ``[onset, end]`` interval when
+    ``end`` is given, else from the first few readings after the
+    onset (a short spike is at most eight readings long).  The event
+    is a recurring artifact only when at least three separate
+    pre-onset runs reach at least 85% of the event's peak and last at
+    least as long as the event run.  A genuinely new peak has no such
+    history and is preserved.  The cut is floored by ``noise`` so a
+    peak buried in noise never counts as an event.
+    """
+    count = len(times)
+    if count < 15 or values is None:
+        return False
+    before = [value for moment, value in zip(times, values) if moment < onset]
+    if len(before) < 6:
+        return False
+    baseline = mid_value(before)
+    if end is not None and end > onset:
+        window = [
+            (moment, value)
+            for moment, value in zip(times, values)
+            if onset <= moment <= end
+        ]
+    else:
+        window = [
+            (moment, value)
+            for moment, value in zip(times, values)
+            if moment >= onset
+        ][:8]
+    if not window:
+        return False
+    peak = max(value - baseline for _, value in window)
+    if peak <= 0:
+        return False
+    cut = baseline + max(0.5 * peak, noise)
+    event_length = 0
+    current = 0
+    for _, value in window:
+        if value > cut:
+            current += 1
+            event_length = max(event_length, current)
+        else:
+            current = 0
+    if event_length == 0:
+        return False
+    matches = 0
+    run_length = 0
+    run_peak = 0.0
+    for moment, value in zip(times, values):
+        if moment >= onset:
+            break
+        if value > cut:
+            run_length += 1
+            run_peak = max(run_peak, value - baseline)
+        else:
+            if run_length >= event_length and run_peak >= 0.85 * peak:
+                matches += 1
+            run_length = 0
+            run_peak = 0.0
+    if run_length >= event_length and run_peak >= 0.85 * peak:
+        matches += 1
+    return matches >= 3
+
+
 def classify_series(timestamps, values):
     """Classify one vibration series.
 
@@ -2970,10 +3042,31 @@ def classify_series(timestamps, values):
         # scales with the level.  Try the absolute-amplitude variant
         # before falling back to level normalisation.
         cycle_removed = strip_absolute_cycle(active_times, active_values)
+    # V6.9 recurrence gate (see is_recurring_spike_artifact): whether
+    # the recurring levels were collapsed, and the same collapse
+    # applied to the pre-despike series so the recurring bumps that
+    # despiking removed stay visible as pre-onset history.
+    levels_collapsed = False
+    undespiked_collapsed = None
     if cycle_removed is not active_values:
         cleaned = despike_isolated(cycle_removed)
     else:
-        cleaned, _ = collapse_recurring_levels(active_times, cleaned)
+        before_collapse = cleaned
+        cleaned, levels_collapsed = collapse_recurring_levels(active_times, cleaned)
+        if levels_collapsed:
+            # Every success path of the collapse returns each reading
+            # as its input minus a per-reading shift, so the shift is
+            # the input-minus-output difference.  Applying those same
+            # shifts to the pre-despike active values keeps the levels
+            # collapsed while preserving the recurring excursions that
+            # despiking had already wiped from the cleaned series.
+            shifts = [
+                before - after
+                for before, after in zip(before_collapse, cleaned)
+            ]
+            undespiked_collapsed = [
+                value - shift for value, shift in zip(active_values, shifts)
+            ]
         cleaned = strip_phase_pattern(active_times, cleaned)
 
     # Patch A: a stable return to an earlier high operating level is
@@ -3030,6 +3123,12 @@ def classify_series(timestamps, values):
         # Patch D, anchor 3: a spike without confirmation evidence
         # is no change.
         if not has_confirmed_pre_onset(active_times, spike):
+            return NO_CHANGE
+        # V6.9: a spike that merely repeats an earlier recurring
+        # excursion of a collapsed cyclic series is no change.
+        if levels_collapsed and is_recurring_spike_artifact(
+            active_times, undespiked_collapsed, spike, None, noise
+        ):
             return NO_CHANGE
         return 'spike_recovery', float(spike)
 
@@ -3092,6 +3191,13 @@ def classify_series(timestamps, values):
         local = find_novel_spike_onset(active_times, active_values, off_intervals)
         if local is not None:
             final_onset = local
+    if label == 'spike_recovery' and levels_collapsed:
+        # V6.9: evaluated only now, after the onset has been refined
+        # above, so the event window is the spike as classified.
+        if is_recurring_spike_artifact(
+            active_times, undespiked_collapsed, final_onset, end, noise
+        ):
+            return NO_CHANGE
     return label, float(min(times[-1], max(times[0], final_onset)))
 
 
