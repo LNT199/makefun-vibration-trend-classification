@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Vibration trend classifier.
+"""Vibration trend classifier, version 6.8.
 
 Reads an irregularly sampled vibration series (times in days, values as
-positive amplitudes) and decides what kind of long-term change, if any, is
-present in the series.  The answer is one of five labels together with the
+positive amplitudes) and decides what kind of long-term change, if any,
+the series contains.  The answer is one of five labels plus the
 estimated onset time of the change:
 
     sustained_rise     a slow, persistent upward drift
@@ -12,32 +12,43 @@ estimated onset time of the change:
     no_change          the series is stable, or only shows temporary effects
     insufficient_data  too few usable readings to decide anything
 
-How the decision is made, in broad strokes:
+How the decision is reached:
 
-1.  Values are converted to log10 space, because the interesting effects
+1.  Values move to log10 space, because the interesting effects
     (steps, drifts, spikes) are multiplicative in the original units.
-2.  Readings that belong to an inactive "floor" regime (the sensor is
-    effectively off, reporting a very low level) are detected and set
-    aside.  A short transient that follows an off period -- the sensor
-    restarting and briefly overshooting -- is also removed, so it is never
-    mistaken for a real change.
-3.  Short isolated glitches (one or two readings) are replaced by the
-    level of their neighbours.  Recurring operating levels and daily or
-    weekly cycles are normalised away when they are stable across the
-    whole series, because they are operating conditions, not changes.
-4.  The remaining series is fitted with a small family of change models
-    (step, power-law rise, two-stage rise, box, pulse) using robust
-    (Huber) regression, and the best model is chosen by penalised loss.
-5.  The onset time of the winning model is refined by a dedicated search
-    (ramp fitting in both linear and log space, two-stage fitting, and a
-    baseline extrapolation for slow rises).  The onset is chosen from the
-    shape of the data, never from a blanket cap on how far it may move.
-6.  Guard rules reject the result when the evidence is too weak: too few
-    active readings (rule A), too short an active span (rule B), or an
-    upward departure that exists only in the last few readings (rule C).
+2.  Readings from an inactive "floor" regime (the sensor effectively
+    off, reporting a very low level) are detected and set aside.  A
+    short transient that follows an off period -- the sensor
+    restarting and briefly overshooting -- is removed too, so it is
+    never mistaken for a real change.
+3.  A stable return to an earlier high operating level (high, then
+    low, then high again, each stretch well established) is recognised
+    as no change, not as a step.
+4.  Every claimed change must be backed by confirmation evidence:
+    at least six readings before the onset spanning at least ten days.
+    A step, spike or rise that lacks that evidence is no change.
+5.  Short isolated glitches (one or two readings) are replaced by the
+    level of their neighbours.  Recurring operating levels and daily
+    or weekly cycles are normalised away when they are stable across
+    the whole series, because they are operating conditions, not
+    changes.
+6.  The remaining series is fitted with a small family of change
+    models (step, power-law rise, two-stage rise, box, pulse) using
+    robust (Huber) regression, and the best model is chosen by
+    penalised loss.
+7.  The onset time of the winning model is refined by a dedicated
+    search (ramp fitting in both linear and log space, two-stage
+    fitting, and a baseline extrapolation for slow rises).  The onset
+    is chosen from the shape of the data, never from a blanket cap on
+    how far it may move.
+8.  Guard rules reject the result when the evidence is too weak: too
+    few active readings (rule A), too short an active span (rule B),
+    or an upward departure that exists only in the last few readings
+    (rule C).
 
-The program is deterministic: running it twice on the same input always
-produces byte-identical output.  Only the Python standard library is used.
+The program is deterministic: running it twice on the same input
+always produces byte-identical output.  Only the Python standard
+library is used.
 """
 
 import bisect
@@ -52,34 +63,36 @@ from collections import defaultdict
 NO_CHANGE = ('no_change', None)
 NOT_ENOUGH_DATA = ('insufficient_data', None)
 
-# Upper bound on the number of time bins used when a series is compressed
-# before model fitting.  Binning keeps the runtime bounded on very long
-# series without changing the fitted shape.
+# Upper bound on the number of time bins used when a series is
+# compressed before model fitting.  Binning keeps the runtime bounded
+# on very long series without changing the fitted shape.
 MAX_TIME_BINS = 384
 
 
-def median_of(values):
+def mid_value(items):
     """Return the median of a non-empty sequence of numbers."""
-    return statistics.median(values)
+    return statistics.median(items)
 
 
-def robust_spread(values, centre=None):
-    """Return a robust scale estimate: 1.4826 times the median absolute
-    deviation of ``values`` around ``centre`` (the median by default).
+def mad_scale(items, centre=None):
+    """Return a robust scale estimate: 1.4826 times the median
+    absolute deviation of ``items`` around ``centre`` (the median by
+    default).
 
     Returns 0.0 for an empty sequence.  The 1.4826 factor makes the
-    estimate consistent with the standard deviation of a normal sample.
+    estimate consistent with the standard deviation of a normal
+    sample.
     """
-    if not values:
+    if not items:
         return 0.0
     if centre is None:
-        centre = median_of(values)
-    return 1.4826 * median_of([abs(item - centre) for item in values])
+        centre = mid_value(items)
+    return 1.4826 * mid_value([abs(item - centre) for item in items])
 
 
-def consecutive_segments(flags):
-    """Yield ``(start, end, value)`` for every maximal run of equal values
-    in a list of flags, where ``end`` is exclusive."""
+def runs_of(flags):
+    """Yield ``(start, end, value)`` for every maximal run of equal
+    values in a list of flags, where ``end`` is exclusive."""
     index = 0
     total = len(flags)
     while index < total:
@@ -91,68 +104,72 @@ def consecutive_segments(flags):
         index = following
 
 
-def median_of_sorted_slice(ordered, low, high):
-    """Return the median of the already-sorted slice ``ordered[low:high]``."""
+def sorted_slice_mid(ordered, low, high):
+    """Return the median of the already-sorted slice
+    ``ordered[low:high]``."""
     middle = (low + high) // 2
     if (high - low) % 2:
         return ordered[middle]
     return (ordered[middle - 1] + ordered[middle]) / 2
 
 
-def estimate_noise_level(values):
+def noise_from_diffs(values):
     """Estimate the point-to-point noise of a series from its first
-    differences.  Successive differences of a noisy signal have a spread
-    of sqrt(2) times the noise, hence the division; the floor of 0.006
-    keeps the estimate sane for almost perfectly flat series."""
-    differences = [later - earlier for earlier, later in zip(values, values[1:])]
-    if not differences:
+    differences.  Successive differences of a noisy signal have a
+    spread of sqrt(2) times the noise, hence the division; the floor
+    of 0.006 keeps the estimate sane for almost perfectly flat
+    series."""
+    diffs = [later - earlier for earlier, later in zip(values, values[1:])]
+    if not diffs:
         return 0.006
-    return max(0.006, robust_spread(differences) / math.sqrt(2))
+    return max(0.006, mad_scale(diffs) / math.sqrt(2))
 
 
-def detect_floor_readings(values):
+def find_floor_mask(values):
     """Detect readings that belong to an inactive "floor" regime.
 
-    Returns a list of booleans, one per reading, True where the reading
-    is judged to be floor (the sensor effectively off, reporting a very
-    low level) and False otherwise.
+    Returns a list of booleans, one per reading, True where the
+    reading is judged to be floor (the sensor effectively off,
+    reporting a very low level) and False otherwise.
 
-    The idea is to look for a large gap in the sorted values that splits
-    the series into a low cluster and a high cluster, far apart in level.
-    A split is accepted only when the two clusters are really distinct
-    and the low readings form a plausible floor pattern: either there are
-    at least two separate stretches of high readings (so the low level
-    keeps recurring), or the low cluster sits at an extremely low level.
-    A second, more permissive pass also accepts a floor when the low
-    readings appear in the interior of the series or recur several times.
+    The idea is to look for a large gap in the sorted values that
+    splits the series into a low cluster and a high cluster, far apart
+    in level.  A split is accepted only when the two clusters are
+    really distinct and the low readings form a plausible floor
+    pattern: either there are at least two separate stretches of high
+    readings (so the low level keeps recurring), or the low cluster
+    sits at an extremely low level.  A second, more permissive pass
+    also accepts a floor when the low readings appear in the interior
+    of the series or recur several times.
     """
     count = len(values)
     if count < 4:
         return [False] * count
     ordered = sorted(values)
 
-    # First pass: only very large gaps (0.30 in log space) in the upper
-    # part of the sorted values.
+    # First pass: only very large gaps (0.30 in log space) in the
+    # upper part of the sorted values.
     first_split = max(3, count - 14, math.ceil(0.70 * count))
     for split in range(first_split, count):
         gap = ordered[split] - ordered[split - 1]
         if gap < 0.30:
             continue
-        low_centre = median_of_sorted_slice(ordered, 0, split)
-        high_centre = median_of_sorted_slice(ordered, split, count)
+        low_centre = sorted_slice_mid(ordered, 0, split)
+        high_centre = sorted_slice_mid(ordered, split, count)
         if high_centre - low_centre < 1.0:
             continue
         cut = (ordered[split] + ordered[split - 1]) / 2
         is_floor = [value <= cut for value in values]
-        segments = list(consecutive_segments(is_floor))
+        segments = list(runs_of(is_floor))
         high_stretches = sum(1 for _, _, flag in segments if not flag)
         enough_high = count - split >= 4 and high_stretches >= 2
         extremely_low = low_centre <= -10 and high_centre - low_centre >= 2
         if enough_high or extremely_low:
             return is_floor
 
-    # Second pass: the eight largest gaps of at least 0.15, with looser
-    # acceptance rules that also cover recurring floor patterns.
+    # Second pass: the eight largest gaps of at least 0.15, with
+    # looser acceptance rules that also cover recurring floor
+    # patterns.
     largest_gaps = heapq.nlargest(
         8,
         (index for index in range(2, count) if ordered[index] - ordered[index - 1] >= 0.15),
@@ -163,15 +180,15 @@ def detect_floor_readings(values):
             continue
         if ordered[split] - ordered[split - 1] < 0.15:
             continue
-        low_centre = median_of_sorted_slice(ordered, 0, split)
-        high_centre = median_of_sorted_slice(ordered, split, count)
+        low_centre = sorted_slice_mid(ordered, 0, split)
+        high_centre = sorted_slice_mid(ordered, split, count)
         if high_centre - low_centre < 0.456:
             continue
-        if robust_spread(ordered[:split], low_centre) > 0.20:
+        if mad_scale(ordered[:split], low_centre) > 0.20:
             continue
         cut = (ordered[split] + ordered[split - 1]) / 2
         is_floor = [value <= cut for value in values]
-        segments = list(consecutive_segments(is_floor))
+        segments = list(runs_of(is_floor))
         low_runs = [(start, end) for start, end, flag in segments if flag and end - start >= 2]
         high_runs = [(start, end) for start, end, flag in segments if not flag and end - start >= 3]
         low_total = sum(is_floor)
@@ -197,14 +214,14 @@ def detect_floor_readings(values):
     return [False] * count
 
 
-def detect_prefix_floor(times, values, already_floor):
+def find_leading_floor(times, values, already_floor):
     """Detect a floor regime that occupies the start of the series.
 
-    If ``already_floor`` already marks any floor reading, it is returned
-    unchanged: a floor found by the general detector takes precedence.
-    Otherwise this looks for a low prefix separated from the rest by a
-    large jump, either through a big gap in the sorted values or through
-    a late, large step in the raw series.
+    If ``already_floor`` already marks any floor reading, it is
+    returned unchanged: a floor found by the general detector takes
+    precedence.  Otherwise this looks for a low prefix separated from
+    the rest by a large jump, either through a big gap in the sorted
+    values or through a late, large step in the raw series.
     """
     if any(already_floor):
         return already_floor
@@ -220,15 +237,15 @@ def detect_prefix_floor(times, values, already_floor):
     ):
         if ordered[split] - ordered[split - 1] < 0.75:
             continue
-        low_centre = median_of_sorted_slice(ordered, 0, split)
-        high_centre = median_of_sorted_slice(ordered, split, count)
+        low_centre = sorted_slice_mid(ordered, 0, split)
+        high_centre = sorted_slice_mid(ordered, split, count)
         if high_centre - low_centre <= 1.0:
             continue
-        if robust_spread(ordered[:split], low_centre) > 0.12:
+        if mad_scale(ordered[:split], low_centre) > 0.12:
             continue
         cut = (ordered[split] + ordered[split - 1]) / 2
         is_floor = [value <= cut for value in values]
-        segments = list(consecutive_segments(is_floor))
+        segments = list(runs_of(is_floor))
         if len(segments) != 2:
             continue
         active = [index for index, flag in enumerate(is_floor) if not flag]
@@ -237,7 +254,7 @@ def detect_prefix_floor(times, values, already_floor):
         if times[active[-1]] - times[active[0]] < 14:
             return is_floor
         if is_floor[0] and len(active) >= 15:
-            recovery = mark_restart_recovery(times, values, is_floor, [False] * count)
+            recovery = flag_restart_recovery(times, values, is_floor, [False] * count)
             if any(recovery):
                 return is_floor
 
@@ -250,7 +267,7 @@ def detect_prefix_floor(times, values, already_floor):
     later = values[cut_index:]
     if (max(later) - min(later) < 0.45
             and min(later) - max(earlier) >= 0.60
-            and median_of(later) - median_of(earlier) >= 1.2
+            and mid_value(later) - mid_value(earlier) >= 1.2
             and max(earlier) - min(earlier) >= 0.45):
         return [index < cut_index for index in range(count)]
 
@@ -266,22 +283,24 @@ def detect_prefix_floor(times, values, already_floor):
         before = values[:jump]
         after = values[jump:]
         if (min(after) - max(before) >= 0.60
-                and median_of(after) - median_of(before) >= 1.2
+                and mid_value(after) - mid_value(before) >= 1.2
                 and max(before) - min(before) >= 0.45
-                and robust_spread(after) <= 0.10):
+                and mad_scale(after) <= 0.10):
             return [index < jump for index in range(count)]
     return already_floor
 
 
-def dense_restart_end(times, values, is_floor, resume_at, baseline, tolerance):
-    """Find where a dense restart transient ends, or return ``resume_at``.
+def dense_restart_stop(times, values, is_floor, resume_at, baseline, tolerance):
+    """Find where a dense restart transient ends, or return
+    ``resume_at``.
 
     Called when the readings right after an off period are densely
     sampled (more than 60 of them within 21 days).  The transient is
-    recognised by binning the readings into quarter-day bins and looking
-    for a shape that rises quickly to a peak within 4 days and then
-    decays back to the baseline: the first bin whose following four bins
-    are all back at the baseline marks the end of the transient.
+    recognised by binning the readings into quarter-day bins and
+    looking for a shape that rises quickly to a peak within 4 days
+    and then decays back to the baseline: the first bin whose
+    following four bins are all back at the baseline marks the end of
+    the transient.
     """
     window_end = bisect.bisect_right(times, times[resume_at] + 21)
     scan = resume_at
@@ -300,7 +319,7 @@ def dense_restart_end(times, values, is_floor, resume_at, baseline, tolerance):
         while following < scan and times[following] < boundary:
             following += 1
         bin_times.append(times[cursor])
-        bin_levels.append(median_of(values[cursor:following]))
+        bin_levels.append(mid_value(values[cursor:following]))
         bin_starts.append(cursor)
         cursor = following
     if len(bin_levels) < 8:
@@ -331,21 +350,22 @@ def dense_restart_end(times, values, is_floor, resume_at, baseline, tolerance):
     return resume_at
 
 
-def mark_restart_transients(times, values, is_floor):
-    """Mark readings that are part of a restart transient after an off
-    period.  Returns a boolean list, True where a reading should be
-    discarded as transient rather than treated as a real change.
+def flag_restart_transients(times, values, is_floor):
+    """Mark readings that are part of a restart transient after an
+    off period.  Returns a boolean list, True where a reading should
+    be discarded as transient rather than treated as a real change.
 
-    For every off stretch that has at least four usable readings before
-    it, the pre-off level is estimated.  A dense transient is handled by
-    :func:`dense_restart_end`; a sparser one is recognised by finding the
-    first window of four readings that has settled back at the baseline
-    and checking that the readings between the resume point and that
-    window rise to an early peak and then mostly fall.
+    For every off stretch that has at least four usable readings
+    before it, the pre-off level is estimated.  A dense transient is
+    handled by :func:`dense_restart_stop`; a sparser one is
+    recognised by finding the first window of four readings that has
+    settled back at the baseline and checking that the readings
+    between the resume point and that window rise to an early peak
+    and then mostly fall.
     """
     count = len(values)
     discard = [False] * count
-    for start, end, off_flag in consecutive_segments(is_floor):
+    for start, end, off_flag in runs_of(is_floor):
         if not off_flag or start < 4 or end >= count - 6:
             continue
         window_start = max(0, start - 40)
@@ -356,9 +376,9 @@ def mark_restart_transients(times, values, is_floor):
         ]
         if len(before) < 4:
             continue
-        baseline = median_of(before)
-        tolerance = max(0.055, 3 * robust_spread(before, baseline))
-        dense_end = dense_restart_end(times, values, is_floor, end, baseline, tolerance)
+        baseline = mid_value(before)
+        tolerance = max(0.055, 3 * mad_scale(before, baseline))
+        dense_end = dense_restart_stop(times, values, is_floor, end, baseline, tolerance)
         if dense_end > end:
             discard[end:dense_end] = [True] * (dense_end - end)
             continue
@@ -371,7 +391,7 @@ def mark_restart_transients(times, values, is_floor):
             tail = values[check:check + 4]
             if any(is_floor[check:check + 4]):
                 break
-            if abs(median_of(tail) - baseline) > tolerance or max(tail) > baseline + 2 * tolerance:
+            if abs(mid_value(tail) - baseline) > tolerance or max(tail) > baseline + 2 * tolerance:
                 continue
             segment = values[end:check + 1]
             peak_at = segment.index(max(segment))
@@ -388,20 +408,21 @@ def mark_restart_transients(times, values, is_floor):
     return discard
 
 
-def mark_restart_recovery(times, values, is_floor, discard):
+def flag_restart_recovery(times, values, is_floor, discard):
     """Extend ``discard`` with restart-transient readings detected by
     half-day binning, and return the updated list.
 
     This is the slower, more careful sibling of
-    :func:`mark_restart_transients`: it groups the readings after each
-    off stretch into half-day bins, requires a clear early peak well
-    above the pre-off baseline, and only discards the readings up to the
-    first bin where the level has settled back at the baseline and stays
-    there afterwards.  When there is no usable pre-off baseline, the tail
-    of the bins themselves is used to estimate it.
+    :func:`flag_restart_transients`: it groups the readings after
+    each off stretch into half-day bins, requires a clear early peak
+    well above the pre-off baseline, and only discards the readings
+    up to the first bin where the level has settled back at the
+    baseline and stays there afterwards.  When there is no usable
+    pre-off baseline, the tail of the bins themselves is used to
+    estimate it.
     """
     count = len(times)
-    for start, end, off_flag in consecutive_segments(is_floor):
+    for start, end, off_flag in runs_of(is_floor):
         if not off_flag or end >= count - 6:
             continue
         stop = end
@@ -418,7 +439,7 @@ def mark_restart_recovery(times, values, is_floor, discard):
             bin_key = int((times[cursor] - times[end]) * 2)
             while following < stop and int((times[following] - times[end]) * 2) == bin_key:
                 following += 1
-            grouped.append((cursor, median_of(values[cursor:following])))
+            grouped.append((cursor, mid_value(values[cursor:following])))
             cursor = following
         if len(grouped) < 7:
             continue
@@ -429,13 +450,13 @@ def mark_restart_recovery(times, values, is_floor, discard):
             if not is_floor[index] and not discard[index]
         ]
         if len(before) >= 3:
-            baseline = median_of(before)
-            tolerance = max(0.045, 3 * robust_spread(before, baseline))
+            baseline = mid_value(before)
+            tolerance = max(0.045, 3 * mad_scale(before, baseline))
         else:
             tail = bin_levels[-min(10, len(bin_levels) // 2):]
-            baseline = median_of(tail)
-            tolerance = max(0.045, 3 * robust_spread(tail, baseline))
-            if robust_spread(tail, baseline) > 0.035:
+            baseline = mid_value(tail)
+            tolerance = max(0.045, 3 * mad_scale(tail, baseline))
+            if mad_scale(tail, baseline) > 0.035:
                 continue
         peak_index = max(range(len(bin_levels)), key=bin_levels.__getitem__)
         if times[bin_indices[peak_index]] - times[end] > 4:
@@ -446,12 +467,12 @@ def mark_restart_recovery(times, values, is_floor, discard):
             continue
         for index in range(peak_index + 2, len(bin_levels) - 4):
             tail = bin_levels[index:index + 5]
-            if abs(median_of(tail) - baseline) > tolerance * 0.65:
+            if abs(mid_value(tail) - baseline) > tolerance * 0.65:
                 continue
-            if robust_spread(tail) > max(0.025, tolerance * 0.60):
+            if mad_scale(tail) > max(0.025, tolerance * 0.60):
                 continue
             falling = bin_levels[peak_index:index + 1]
-            if falling[0] - median_of(tail) < max(0.10, 2 * tolerance):
+            if falling[0] - mid_value(tail) < max(0.10, 2 * tolerance):
                 continue
             steps_down = sum(
                 later <= earlier + 0.40 * tolerance
@@ -460,7 +481,7 @@ def mark_restart_recovery(times, values, is_floor, discard):
             if steps_down < 0.65 * (len(falling) - 1):
                 continue
             later = bin_levels[index:]
-            if abs(median_of(later) - baseline) > tolerance:
+            if abs(mid_value(later) - baseline) > tolerance:
                 continue
             if sum(abs(level - baseline) <= 2 * tolerance for level in later) < 0.75 * len(later):
                 continue
@@ -469,16 +490,17 @@ def mark_restart_recovery(times, values, is_floor, discard):
     return discard
 
 
-def snap_onset_after_gap(times, onset, off_intervals=()):
+def snap_onset_past_gap(times, onset, off_intervals=()):
     """Snap an onset estimate to the first new-level reading after a
     long sampling gap.
 
-    When the true onset falls inside a long gap, the acceptance bracket
-    for the onset collapses to the readings around it, so reporting the
-    first reading at the new level is safe both when the true onset is
-    exactly at that reading and when it lies inside the gap.  The snap
-    is applied when the gap around the onset is much wider than the
-    neighbouring sampling intervals, or when the gap is an off period.
+    When the true onset falls inside a long gap, the acceptance
+    bracket for the onset collapses to the readings around it, so
+    reporting the first reading at the new level is safe both when
+    the true onset is exactly at that reading and when it lies inside
+    the gap.  The snap is applied when the gap around the onset is
+    much wider than the neighbouring sampling intervals, or when the
+    gap is an off period.
     """
     position = bisect.bisect_right(times, onset)
     if position == 0 or position == len(times) or onset <= times[position - 1]:
@@ -495,21 +517,21 @@ def snap_onset_after_gap(times, onset, off_intervals=()):
         )
         if later > earlier and (earlier, later) != (left_time, right_time)
     ]
-    if neighbourhood and right_time - left_time > max(8.0, 4 * median_of(neighbourhood)):
+    if neighbourhood and right_time - left_time > max(8.0, 4 * mid_value(neighbourhood)):
         return right_time
     return onset
 
 
-def remove_isolated_glitches(values):
+def despike_isolated(values):
     """Replace isolated one- or two-reading glitches by the level of
     their neighbours.
 
-    A reading is a glitch when it jumps far from the median of the three
-    readings before it, while the readings after it return to a level
-    close to the before-level, and the glitch readings sit clearly on
-    one side of the midpoint between the before and after levels.  The
-    first and last readings get the same treatment against their five
-    nearest neighbours.
+    A reading is a glitch when it jumps far from the median of the
+    three readings before it, while the readings after it return to a
+    level close to the before-level, and the glitch readings sit
+    clearly on one side of the midpoint between the before and after
+    levels.  The first and last readings get the same treatment
+    against their five nearest neighbours.
     """
     count = len(values)
     if count < 7:
@@ -519,7 +541,7 @@ def remove_isolated_glitches(values):
     glitch_limit = 0.062999999999
     while index < count - 3:
         before = values[index - 3:index]
-        before_level = median_of(before)
+        before_level = mid_value(before)
         if abs(values[index] - before_level) <= glitch_limit:
             index += 1
             continue
@@ -529,7 +551,7 @@ def remove_isolated_glitches(values):
             if after_start + 3 > count:
                 continue
             after = values[after_start:after_start + 3]
-            after_level = median_of(after)
+            after_level = mid_value(after)
             if abs(values[index] - after_level) <= glitch_limit:
                 continue
             if (values[index] - before_level) * (values[index] - after_level) <= 0:
@@ -539,7 +561,7 @@ def remove_isolated_glitches(values):
                 or (values[index + 1] - before_level) * (values[index] - before_level) <= 0
             ):
                 continue
-            tolerance = max(0.09, 4 * robust_spread(before + after))
+            tolerance = max(0.09, 4 * mad_scale(before + after))
             if abs(before_level - after_level) > tolerance * 0.6:
                 continue
             middle = (before_level + after_level) / 2
@@ -556,9 +578,9 @@ def remove_isolated_glitches(values):
 
     if count >= 6:
         for position, neighbours in ((0, values[1:6]), (count - 1, values[-6:-1])):
-            level = median_of(neighbours)
+            level = mid_value(neighbours)
             nearest = neighbours[:2] if position == 0 else neighbours[-2:]
-            spread = robust_spread(neighbours, level)
+            spread = mad_scale(neighbours, level)
             if abs(values[position] - level) > max(0.12, 5 * spread) and all(
                 abs(values[position] - item) > max(0.12, 3 * spread) for item in nearest
             ):
@@ -566,10 +588,10 @@ def remove_isolated_glitches(values):
     return cleaned
 
 
-def majority_smoothed_states(states):
-    """Smooth a list of discrete states by majority vote over a sliding
-    window of five (two neighbours on each side).  Ties are broken by
-    taking the value that appears first in the window."""
+def majority_smooth(states):
+    """Smooth a list of discrete states by majority vote over a
+    sliding window of five (two neighbours on each side).  Ties are
+    broken by taking the value that appears first in the window."""
     total = len(states)
     smoothed = []
     for index in range(total):
@@ -578,18 +600,19 @@ def majority_smoothed_states(states):
     return smoothed
 
 
-def normalize_recurring_levels(times, values):
-    """Detect recurring operating levels and shift them onto the lowest
-    level, returning ``(adjusted_values, changed)``.
+def collapse_recurring_levels(times, values):
+    """Detect recurring operating levels and shift them onto the
+    lowest level, returning ``(adjusted_values, changed)``.
 
     When a series keeps switching between a few stable levels (for
     example a machine that runs at several set points), the switching
     itself is not a change.  This finds a split of the sorted values
     into two to four clusters whose centres are well separated, checks
     that every level recurs on both sides of the middle of the series,
-    and, when the check passes, subtracts each reading's cluster offset
-    so that all levels collapse onto the lowest one.  A final fallback
-    tries a single two-level split found by repeated median bisection.
+    and, when the check passes, subtracts each reading's cluster
+    offset so that all levels collapse onto the lowest one.  A final
+    fallback tries a single two-level split found by repeated median
+    bisection.
     """
     count = len(values)
     if count < 24:
@@ -608,16 +631,16 @@ def normalize_recurring_levels(times, values):
     middle_time = (times[0] + times[-1]) / 2
     small_cuts = [index for index in candidates if ordered[index] - ordered[index - 1] >= 0.025]
 
-    # First attempt: a late, permanent move to the highest level, with
-    # all lower levels recurring before it.
+    # First attempt: a late, permanent move to the highest level,
+    # with all lower levels recurring before it.
     for cluster_count in range(min(3, len(small_cuts)), 1, -1):
         boundaries = [0] + sorted(small_cuts[:cluster_count]) + [count]
         groups = [ordered[start:end] for start, end in zip(boundaries, boundaries[1:])]
-        centres = [median_of(group) for group in groups]
+        centres = [mid_value(group) for group in groups]
         if any(len(group) < 4 for group in groups):
             continue
         if any(
-            later - earlier < max(0.075, 3 * max(robust_spread(first, earlier), robust_spread(second, later)))
+            later - earlier < max(0.075, 3 * max(mad_scale(first, earlier), mad_scale(second, later)))
             for earlier, later, first, second in zip(centres, centres[1:], groups, groups[1:])
         ):
             continue
@@ -631,7 +654,7 @@ def normalize_recurring_levels(times, values):
             continue
         history = [
             (start, end, level)
-            for start, end, level in consecutive_segments(majority_smoothed_states(state[:first_top]))
+            for start, end, level in runs_of(majority_smooth(state[:first_top]))
             if end - start >= 3
         ]
         if any(sum(level == wanted for _, _, level in history) < 2 for wanted in range(top)):
@@ -649,9 +672,9 @@ def normalize_recurring_levels(times, values):
         groups = [ordered[start:end] for start, end in zip(boundaries, boundaries[1:])]
         if any(len(group) < max(4, count // 20) for group in groups):
             continue
-        centres = [median_of(group) for group in groups]
+        centres = [mid_value(group) for group in groups]
         if any(
-            later - earlier < max(0.12, 4 * max(robust_spread(first, earlier), robust_spread(second, later)))
+            later - earlier < max(0.12, 4 * max(mad_scale(first, earlier), mad_scale(second, later)))
             for earlier, later, first, second in zip(centres, centres[1:], groups, groups[1:])
         ):
             continue
@@ -659,7 +682,7 @@ def normalize_recurring_levels(times, values):
         state = [bisect.bisect_right(thresholds, value) for value in values]
         segments = [
             (start, end, level)
-            for start, end, level in consecutive_segments(majority_smoothed_states(state))
+            for start, end, level in runs_of(majority_smooth(state))
             if end - start >= max(3, count // 50)
         ]
         if len([1 for first, second in zip(segments, segments[1:]) if first[2] != second[2]]) < 3:
@@ -675,9 +698,10 @@ def normalize_recurring_levels(times, values):
             value - centres[level] + centres[0] for value, level in zip(values, state)
         ], True
 
-    # Fallback: a single two-level split found by repeated bisection of
-    # the value range, accepted only when the two levels are far apart
-    # and each recurs at least three times on both sides of the middle.
+    # Fallback: a single two-level split found by repeated bisection
+    # of the value range, accepted only when the two levels are far
+    # apart and each recurs at least three times on both sides of the
+    # middle.
     low_centre = ordered[count // 4]
     high_centre = ordered[3 * count // 4]
     split_index = None
@@ -688,18 +712,18 @@ def normalize_recurring_levels(times, values):
         if split_index < max(4, count // 12) or count - split_index < max(4, count // 12):
             converged = False
             break
-        low_centre = median_of_sorted_slice(ordered, 0, split_index)
-        high_centre = median_of_sorted_slice(ordered, split_index, count)
+        low_centre = sorted_slice_mid(ordered, 0, split_index)
+        high_centre = sorted_slice_mid(ordered, split_index, count)
     if converged:
         gap = high_centre - low_centre
         if gap >= max(
             0.10,
-            3.6 * max(robust_spread(ordered[:split_index], low_centre), robust_spread(ordered[split_index:], high_centre)),
+            3.6 * max(mad_scale(ordered[:split_index], low_centre), mad_scale(ordered[split_index:], high_centre)),
         ):
             state = [value >= (low_centre + high_centre) / 2 for value in values]
             segments = [
                 (start, end, level)
-                for start, end, level in consecutive_segments(majority_smoothed_states(state))
+                for start, end, level in runs_of(majority_smooth(state))
                 if end - start >= max(3, count // 40)
             ]
             if (
@@ -716,13 +740,14 @@ def normalize_recurring_levels(times, values):
     return values, False
 
 
-def fit_single_sinusoid(times, values, period):
+def fit_one_sine(times, values, period):
     """Fit a single sinusoid of the given period to ``values``.
 
-    A linear trend is removed first, the residuals are clipped to limit
-    the influence of outliers, and the cosine and sine coefficients are
-    solved by least squares.  Returns ``(cosine, sine)`` or None when
-    the fit is degenerate or explains too little of the variance.
+    A linear trend is removed first, the residuals are clipped to
+    limit the influence of outliers, and the cosine and sine
+    coefficients are solved by least squares.  Returns
+    ``(cosine, sine)`` or None when the fit is degenerate or explains
+    too little of the variance.
     """
     count = len(times)
     if count < 24:
@@ -737,7 +762,7 @@ def fit_single_sinusoid(times, values, period):
         value - mean_value - slope * (moment - mean_time)
         for moment, value in zip(times, values)
     ]
-    clip = max(0.025, 3 * robust_spread(residuals))
+    clip = max(0.025, 3 * mad_scale(residuals))
     residuals = [min(clip, max(-clip, item)) for item in residuals]
     angular = 2 * math.pi / period
     cosines = [math.cos(angular * moment) for moment in times]
@@ -761,18 +786,18 @@ def fit_single_sinusoid(times, values, period):
     return coef_cos, coef_sin
 
 
-def remove_harmonic_by_halves(times, values, period):
+def strip_harmonic_if_stable(times, values, period):
     """Remove a harmonic of the given period when both halves of the
     series agree on it.
 
-    The sinusoid is fitted separately on the first and second halves; if
-    the two fits have similar amplitude and point in the same direction,
-    their average is subtracted from the whole series.  Otherwise the
-    series is returned unchanged.
+    The sinusoid is fitted separately on the first and second halves;
+    if the two fits have similar amplitude and point in the same
+    direction, their average is subtracted from the whole series.
+    Otherwise the series is returned unchanged.
     """
     split = bisect.bisect_left(times, (times[0] + times[-1]) / 2)
-    first_fit = fit_single_sinusoid(times[:split], values[:split], period)
-    second_fit = fit_single_sinusoid(times[split:], values[split:], period)
+    first_fit = fit_one_sine(times[:split], values[:split], period)
+    second_fit = fit_one_sine(times[split:], values[split:], period)
     if not first_fit or not second_fit:
         return values
     first_amp = math.hypot(*first_fit)
@@ -792,7 +817,7 @@ def remove_harmonic_by_halves(times, values, period):
     ]
 
 
-def fit_blocked_sinusoid(times, values, period):
+def fit_blocked_sine(times, values, period):
     """Fit a sinusoid of the given period using blocked detrending.
 
     The series is split into up to five blocks; within each block a
@@ -828,7 +853,7 @@ def fit_blocked_sinusoid(times, values, period):
         residuals = detrended(values[low:high], centred, scale)
         cos_part = detrended(cosines[low:high], centred, scale)
         sin_part = detrended(sines[low:high], centred, scale)
-        clip = max(0.04, 4 * robust_spread(residuals))
+        clip = max(0.04, 4 * mad_scale(residuals))
         residuals = [max(-clip, min(clip, item)) for item in residuals]
         for residual, cos_value, sin_value in zip(residuals, cos_part, sin_part):
             cross_cr += residual * cos_value
@@ -847,15 +872,16 @@ def fit_blocked_sinusoid(times, values, period):
     return coef_cos, coef_sin
 
 
-def remove_sparse_cycles(times, values):
+def strip_sparse_cycles(times, values):
     """Remove daily and weekly cycles from a sparsely sampled series.
 
-    Only applies to series of 48 to 1800 readings.  For each of the two
-    periods, a blocked sinusoid is fitted on each half; when the halves
-    agree, the sinusoid fitted on the whole series is subtracted, but
-    only if doing so actually reduces the noise level by at least 35%.
-    Returns the input list itself when nothing is removed, so callers
-    can tell by identity whether a cycle was taken out.
+    Only applies to series of 48 to 1800 readings.  For each of the
+    two periods, a blocked sinusoid is fitted on each half; when the
+    halves agree, the sinusoid fitted on the whole series is
+    subtracted, but only if doing so actually reduces the noise level
+    by at least 35%.  Returns the input list itself when nothing is
+    removed, so callers can tell by identity whether a cycle was
+    taken out.
     """
     if not 48 <= len(times) <= 1800:
         return values
@@ -864,8 +890,8 @@ def remove_sparse_cycles(times, values):
     for period in (1.0, 7.0):
         if times[-1] - times[0] < 6 * period:
             continue
-        first_fit = fit_blocked_sinusoid(times[:middle], result[:middle], period)
-        second_fit = fit_blocked_sinusoid(times[middle:], result[middle:], period)
+        first_fit = fit_blocked_sine(times[:middle], result[:middle], period)
+        second_fit = fit_blocked_sine(times[middle:], result[middle:], period)
         if first_fit is None or second_fit is None:
             continue
         first_amp = math.hypot(*first_fit)
@@ -876,7 +902,7 @@ def remove_sparse_cycles(times, values):
             continue
         if sum(first * second for first, second in zip(first_fit, second_fit)) < 0.90 * first_amp * second_amp:
             continue
-        whole_fit = fit_blocked_sinusoid(times, result, period)
+        whole_fit = fit_blocked_sine(times, result, period)
         if whole_fit is None:
             continue
         angular = 2 * math.pi / period
@@ -884,12 +910,12 @@ def remove_sparse_cycles(times, values):
             value - whole_fit[0] * math.cos(angular * moment) - whole_fit[1] * math.sin(angular * moment)
             for moment, value in zip(times, result)
         ]
-        if estimate_noise_level(candidate) < 0.65 * estimate_noise_level(result):
+        if noise_from_diffs(candidate) < 0.65 * noise_from_diffs(result):
             result = candidate
     return result
 
 
-def remove_additive_cycle(times, values):
+def strip_absolute_cycle(times, values):
     """Remove a cycle whose amplitude is constant in absolute terms.
 
     The log-domain cycle removal only catches cycles whose amplitude
@@ -913,19 +939,19 @@ def remove_additive_cycle(times, values):
     for period in (1.0, 7.0):
         if times[-1] - times[0] < 6 * period:
             continue
-        first_fit = fit_blocked_sinusoid(times[:split], raw[:split], period)
-        second_fit = fit_blocked_sinusoid(times[split:], raw[split:], period)
+        first_fit = fit_blocked_sine(times[:split], raw[:split], period)
+        second_fit = fit_blocked_sine(times[split:], raw[split:], period)
         if first_fit is None or second_fit is None:
             continue
         first_amp = math.hypot(*first_fit)
         second_amp = math.hypot(*second_fit)
-        if min(first_amp, second_amp) < 0.05 * median_of(raw):
+        if min(first_amp, second_amp) < 0.05 * mid_value(raw):
             continue
         if not 0.78 <= first_amp / second_amp <= 1.28:
             continue
         if sum(first * second for first, second in zip(first_fit, second_fit)) < 0.96 * first_amp * second_amp:
             continue
-        whole_fit = fit_blocked_sinusoid(times, raw, period)
+        whole_fit = fit_blocked_sine(times, raw, period)
         if whole_fit is None:
             continue
         angular = 2 * math.pi / period
@@ -936,20 +962,21 @@ def remove_additive_cycle(times, values):
         if min(adjusted) <= 0:
             continue
         candidate = [math.log10(value) + peak for value in adjusted]
-        if estimate_noise_level(candidate) < 0.60 * estimate_noise_level(values):
+        if noise_from_diffs(candidate) < 0.60 * noise_from_diffs(values):
             return candidate
     return values
 
 
-def remove_seasonal_phase_pattern(times, values):
+def strip_phase_pattern(times, values):
     """Remove a repeating phase pattern within each day or week.
 
     For each of the two periods, readings are grouped by cycle and by
-    phase (eight phases per period).  The median offset of each phase is
-    estimated separately on the first and second halves of the series;
-    when the two halves agree and the pattern has real amplitude, the
-    phase offsets are subtracted.  When the phase pattern cannot be
-    estimated reliably, the harmonic fallback is used instead.
+    phase (eight phases per period).  The median offset of each phase
+    is estimated separately on the first and second halves of the
+    series; when the two halves agree and the pattern has real
+    amplitude, the phase offsets are subtracted.  When the phase
+    pattern cannot be estimated reliably, the harmonic fallback is
+    used instead.
     """
     count = len(values)
     if count < 48:
@@ -973,10 +1000,10 @@ def remove_seasonal_phase_pattern(times, values):
                 by_phase.setdefault(phase, []).append(result[index])
             if len(by_phase) < 5:
                 continue
-            level = median_of([median_of(group) for group in by_phase.values()])
+            level = mid_value([mid_value(group) for group in by_phase.values()])
             usable_cycles += 1
             for phase, group in by_phase.items():
-                offset = median_of(group) - level
+                offset = mid_value(group) - level
                 if times[indices[0]] < middle_time:
                     early_offsets[phase].append(offset)
                 else:
@@ -985,18 +1012,18 @@ def remove_seasonal_phase_pattern(times, values):
             len(early) < 3 or len(late) < 3
             for early, late in zip(early_offsets, late_offsets)
         ):
-            result = remove_harmonic_by_halves(times, result, period)
+            result = strip_harmonic_if_stable(times, result, period)
             continue
-        early_medians = [median_of(group) for group in early_offsets]
-        late_medians = [median_of(group) for group in late_offsets]
+        early_medians = [mid_value(group) for group in early_offsets]
+        late_medians = [mid_value(group) for group in late_offsets]
         amplitude = max(early_medians) - min(early_medians)
         if amplitude < 0.035 or max(
             abs(first - second) for first, second in zip(early_medians, late_medians)
         ) > max(0.035, 0.45 * amplitude):
-            result = remove_harmonic_by_halves(times, result, period)
+            result = strip_harmonic_if_stable(times, result, period)
             continue
         offsets = [(first + second) / 2 for first, second in zip(early_medians, late_medians)]
-        centre = median_of(offsets)
+        centre = mid_value(offsets)
         result = [
             value - offsets[min(7, int((moment % period) * 8 / period))] + centre
             for moment, value in zip(times, result)
@@ -1004,19 +1031,20 @@ def remove_seasonal_phase_pattern(times, values):
     return result
 
 
-def is_late_only_departure(times, values):
+def tail_only_departure(times, values):
     """Rule C: is the only upward departure confined to the last few
     readings?  Returns True when the series ends with 2 to 5 elevated
-    readings while the rest of the series shows no comparable sustained
-    elevation, and no earlier five-reading window sits at the same
-    elevated level.  Such a tail is not enough evidence for a change.
+    readings while the rest of the series shows no comparable
+    sustained elevation, and no earlier five-reading window sits at
+    the same elevated level.  Such a tail is not enough evidence for a
+    change.
     """
     count = len(values)
     if count < 15:
         return False
     history = values[:-5]
-    baseline = median_of(history)
-    tolerance = max(0.045, 3.0 * robust_spread(history, baseline))
+    baseline = mid_value(history)
+    tolerance = max(0.045, 3.0 * mad_scale(history, baseline))
     tail_start = count
     while tail_start > 0 and values[tail_start - 1] > baseline + tolerance:
         tail_start -= 1
@@ -1026,28 +1054,29 @@ def is_late_only_departure(times, values):
     elevated_before = [
         value > baseline + tolerance for value in values[:tail_start]
     ]
-    if any(flag and end - start >= 3 for start, end, flag in consecutive_segments(elevated_before)):
+    if any(flag and end - start >= 3 for start, end, flag in runs_of(elevated_before)):
         return False
-    tail_level = median_of(values[tail_start:])
+    tail_level = mid_value(values[tail_start:])
     for start in range(max(0, tail_start - 4)):
-        if abs(median_of(values[start:start + 5]) - tail_level) <= tolerance * 0.65:
+        if abs(mid_value(values[start:start + 5]) - tail_level) <= tolerance * 0.65:
             return False
     return True
 
 
-def bin_time_series(times, values, limit=MAX_TIME_BINS):
+def bin_series(times, values, limit=MAX_TIME_BINS):
     """Compress a series into at most ``limit`` time bins.
 
-    When the series is short and regularly sampled it is returned as-is
-    (with unit weights).  Otherwise the time range is divided into equal
-    bins; each bin is split into a few chunks and each chunk contributes
-    its median time, median value, and a weight of one over the number
-    of chunks, so that dense bins do not dominate the fit.
+    When the series is short and regularly sampled it is returned
+    as-is (with unit weights).  Otherwise the time range is divided
+    into equal bins; each bin is split into a few chunks and each
+    chunk contributes its median time, median value, and a weight of
+    one over the number of chunks, so that dense bins do not dominate
+    the fit.
     """
     count = len(times)
     if count <= limit:
         gaps = [later - earlier for earlier, later in zip(times, times[1:]) if later > earlier]
-        if gaps and max(gaps) <= 4 * median_of(gaps) and len(gaps) == count - 1:
+        if gaps and max(gaps) <= 4 * mid_value(gaps) and len(gaps) == count - 1:
             return times[:], values[:], [1.0] * count
     width = max((times[-1] - times[0]) / limit, 1e-12)
     groups = []
@@ -1068,21 +1097,21 @@ def bin_time_series(times, values, limit=MAX_TIME_BINS):
         for chunk in range(chunks):
             low = start + (end - start) * chunk // chunks
             high = start + (end - start) * (chunk + 1) // chunks
-            binned_times.append(median_of(times[low:high]))
-            binned_values.append(median_of(values[low:high]))
+            binned_times.append(mid_value(times[low:high]))
+            binned_values.append(mid_value(values[low:high]))
             binned_weights.append(1 / chunks)
     return binned_times, binned_values, binned_weights
 
 
-def fit_weighted_line(values, weights, design, noise):
+def huber_line_fit(values, weights, design, noise):
     """Fit ``value = intercept + slope * design`` by weighted least
     squares with one Huber reweighting pass.
 
     Returns ``(loss, intercept, slope)`` where the loss is the Huber
     loss with threshold ``max(0.035, 2.5 * noise)``, or None when the
     design has no variance or the fitted slope is not positive.  The
-    slope must be positive because every model here describes an upward
-    change.
+    slope must be positive because every model here describes an
+    upward change.
     """
     total_weight = sum(weights)
     sum_x = sum_y = sum_xx = sum_xy = 0.0
@@ -1128,15 +1157,16 @@ def fit_weighted_line(values, weights, design, noise):
     return loss, intercept, slope
 
 
-def build_model_vector(times, kind, onset, end=None, shape=1.0):
+def model_design(times, kind, onset, end=None, shape=1.0):
     """Build the design vector of a change model over ``times``.
 
     Kinds: ``'step'`` (0 before the onset, 1 after), ``'rise'`` (a
-    power-law ramp with exponent ``shape``), ``'two'`` (a two-stage rise
-    with knee and second-stage ratio given by ``shape``), ``'box'`` (1
-    between onset and end), ``'pulse'`` (a trapezoid rising over the
-    first ``shape[0]`` fraction and falling over the last ``shape[1]``
-    fraction).  All vectors are 0 before the onset and rise to 1.
+    power-law ramp with exponent ``shape``), ``'two'`` (a two-stage
+    rise with knee and second-stage ratio given by ``shape``),
+    ``'box'`` (1 between onset and end), ``'pulse'`` (a trapezoid
+    rising over the first ``shape[0]`` fraction and falling over the
+    last ``shape[1]`` fraction).  All vectors are 0 before the onset
+    and rise to 1.
     """
     if kind == 'step':
         return [float(moment >= onset) for moment in times]
@@ -1167,15 +1197,15 @@ def build_model_vector(times, kind, onset, end=None, shape=1.0):
     raise ValueError(kind)
 
 
-def candidate_split_points(times, values, weights):
+def split_candidates(times, values, weights):
     """Find candidate change points from prefix sums, in O(n).
 
-    Two lists are returned, each holding up to eight ``(score, index)``
-    pairs: the best step splits (a sudden level shift) and the best
-    hinge splits (a change of slope).  The step score comes from the
-    weighted mean shift of the prefix, the hinge score from the
-    regression gain of a hinge at that index, scanned from the end so
-    that the suffix sums are available.
+    Two lists are returned, each holding up to eight ``(score,
+    index)`` pairs: the best step splits (a sudden level shift) and
+    the best hinge splits (a change of slope).  The step score comes
+    from the weighted mean shift of the prefix, the hinge score from
+    the regression gain of a hinge at that index, scanned from the end
+    so that the suffix sums are available.
     """
     count = len(times)
     total_weight = sum(weights)
@@ -1214,12 +1244,12 @@ def candidate_split_points(times, values, weights):
     return heapq.nlargest(8, step_candidates), heapq.nlargest(8, hinge_candidates)
 
 
-def approximate_gain(values, weights, design, mean_value, total_weight):
+def approx_gain(values, weights, design, mean_value, total_weight):
     """Approximate the regression gain of a design vector without a
     full fit: the squared weighted covariance of the design with the
-    centred values, divided by the design's weighted variance.  Returns
-    -1 when the design cannot help (no variance or a non-positive
-    direction)."""
+    centred values, divided by the design's weighted variance.
+    Returns -1 when the design cannot help (no variance or a
+    non-positive direction)."""
     sum_x = sum_xx = sum_xy = 0.0
     for value, weight, basis_value in zip(values, weights, design):
         if basis_value:
@@ -1233,27 +1263,28 @@ def approximate_gain(values, weights, design, mean_value, total_weight):
     return -1.0
 
 
-def search_best_change_model(times, values, weights, noise):
+def search_change_models(times, values, weights, noise):
     """Search a family of change models and return the best one.
 
-    Models are fitted with robust regression and compared by penalised
-    loss (a complexity penalty per model kind).  The search proceeds in
-    stages: clear steps first (with an early return for a very clean
-    step), then power-law rises (coarse grid, then a refined grid around
-    the best onset), then two-stage rises, then box (spike) intervals
-    found by a rectangular gain scan, and finally pulse shapes around
-    the best box.  Only the four best candidates of each kind are fully
-    fitted, which keeps the search fast.
+    Models are fitted with robust regression and compared by
+    penalised loss (a complexity penalty per model kind).  The search
+    proceeds in stages: clear steps first (with an early return for a
+    very clean step), then power-law rises (coarse grid, then a
+    refined grid around the best onset), then two-stage rises, then
+    box (spike) intervals found by a rectangular gain scan, and
+    finally pulse shapes around the best box.  Only the four best
+    candidates of each kind are fully fitted, which keeps the search
+    fast.
 
-    Returns a tuple ``(score, kind, onset, end, shape, base, amplitude)``
-    or None when no model beats the constant (no-change) model by a
-    clear margin.
+    Returns a tuple ``(score, kind, onset, end, shape, base,
+    amplitude)`` or None when no model beats the constant (no-change)
+    model by a clear margin.
     """
     count = len(times)
     total_weight = sum(weights)
     huber_limit = max(0.035, 2.5 * noise)
     mean_value = sum(value * weight for value, weight in zip(values, weights)) / total_weight
-    median_value = median_of(values)
+    median_value = mid_value(values)
     null_loss = sum(
         weight * (residual * residual if residual <= huber_limit else huber_limit * (2 * residual - huber_limit))
         for weight, residual in zip(weights, [abs(value - median_value) for value in values])
@@ -1271,11 +1302,11 @@ def search_best_change_model(times, values, weights, noise):
             return
         if end is not None and end <= onset:
             return
-        design = build_model_vector(times, kind, onset, end, shape)
+        design = model_design(times, kind, onset, end, shape)
         positive = sum(1 for item in design if item > 0)
         if positive < 3 or count - positive < 2:
             return
-        gain = approximate_gain(values, weights, design, mean_value, total_weight)
+        gain = approx_gain(values, weights, design, mean_value, total_weight)
         if gain < 0:
             return
         key = (kind, shape) if kind == 'rise' else (kind,)
@@ -1285,10 +1316,10 @@ def search_best_change_model(times, values, weights, noise):
         del bucket[4:]
 
     def fit_candidate(kind, onset, end, shape):
-        """Fully fit one candidate and keep it if it is the best of its
-        kind so far."""
-        fitted = fit_weighted_line(
-            values, weights, build_model_vector(times, kind, onset, end, shape), noise
+        """Fully fit one candidate and keep it if it is the best of
+        its kind so far."""
+        fitted = huber_line_fit(
+            values, weights, model_design(times, kind, onset, end, shape), noise
         )
         if fitted is None:
             return
@@ -1309,13 +1340,14 @@ def search_best_change_model(times, values, weights, noise):
     def midpoint(index):
         return (times[index - 1] + times[index]) / 2
 
-    step_seeds, hinge_seeds = candidate_split_points(times, values, weights)
+    step_seeds, hinge_seeds = split_candidates(times, values, weights)
     for _, index in step_seeds:
         propose('step', midpoint(index))
     evaluate_pool()
 
-    # A very clean step needs no further search: both halves flat, the
-    # jump large, and almost no reading on the wrong side of the cut.
+    # A very clean step needs no further search: both halves flat,
+    # the jump large, and almost no reading on the wrong side of the
+    # cut.
     if 'step' in best_by_kind:
         step_model = best_by_kind['step']
         split = bisect.bisect_left(times, step_model[2])
@@ -1326,13 +1358,13 @@ def search_best_change_model(times, values, weights, noise):
             len(before) >= 3
             and len(after) >= 3
             and jump >= max(0.07, 5 * noise)
-            and max(robust_spread(before), robust_spread(after)) <= jump * 0.12
+            and max(mad_scale(before), mad_scale(after)) <= jump * 0.12
         ):
             half_before = len(before) // 2
             half_after = len(after) // 2
             if max(
-                abs(median_of(before[:half_before]) - median_of(before[half_before:])),
-                abs(median_of(after[:half_after]) - median_of(after[half_after:])),
+                abs(mid_value(before[:half_before]) - mid_value(before[half_before:])),
+                abs(mid_value(after[:half_after]) - mid_value(after[half_after:])),
             ) <= jump * 0.12:
                 if (
                     sum(abs(item - step_model[5]) > jump * 0.25 for item in before) <= len(before) * 0.04
@@ -1394,7 +1426,7 @@ def search_best_change_model(times, values, weights, noise):
     spike_threshold = median_value + max(0.055, 2.4 * noise)
     extra_intervals = [
         (rectangle_gain(start, end), start, end)
-        for start, end, flag in consecutive_segments([value > spike_threshold for value in values])
+        for start, end, flag in runs_of([value > spike_threshold for value in values])
         if flag and end - start >= 3 and start >= 2 and end <= count - 2
     ]
     intervals += heapq.nlargest(8, extra_intervals)
@@ -1439,14 +1471,15 @@ def search_best_change_model(times, values, weights, noise):
     return winner
 
 
-def nelder_mead_minimize(evaluate, seed, steps, iterations=60):
+def nelder_mead(evaluate, seed, steps, iterations=60):
     """Minimise a function of a few variables by the Nelder-Mead
     simplex method.
 
     ``seed`` is the starting point, ``steps`` the initial simplex size
-    in each coordinate.  The simplex is reflected, expanded, contracted
-    or shrunk until the vertices agree to within 0.00005 or the
-    iteration budget is used up.  Returns the best vertex found.
+    in each coordinate.  The simplex is reflected, expanded,
+    contracted or shrunk until the vertices agree to within 0.00005
+    or the iteration budget is used up.  Returns the best vertex
+    found.
     """
     dimension = len(seed)
     vertices = [tuple(seed)] + [
@@ -1484,14 +1517,15 @@ def nelder_mead_minimize(evaluate, seed, steps, iterations=60):
     return min(vertices, key=evaluate)
 
 
-def refine_spike_onset(times, values, model, noise):
+def refine_spike_start(times, values, model, noise):
     """Refine the onset of a spike (box or pulse) model.
 
-    The pulse is re-fitted as a trapezoid (and, as an alternative, as a
-    triangle) whose four corners are optimised by the simplex method
-    from several starting points.  The triangular fit carries no extra
-    complexity penalty, the trapezoid one carries a small penalty for
-    its extra corner.  Returns the best onset found, in days.
+    The pulse is re-fitted as a trapezoid (and, as an alternative, as
+    a triangle) whose four corners are optimised by the simplex
+    method from several starting points.  The triangular fit carries
+    no extra complexity penalty, the trapezoid one carries a small
+    penalty for its extra corner.  Returns the best onset found, in
+    days.
     """
     _, _, onset, finish, shape, _, _ = model
     origin = times[0]
@@ -1501,9 +1535,9 @@ def refine_spike_onset(times, values, model, noise):
         binned_values = values
         weights = [1.0] * len(times)
     else:
-        binned_times, binned_values, weights = bin_time_series(times, values, 1024)
+        binned_times, binned_values, weights = bin_series(times, values, 1024)
     normalised = [(moment - origin) / span for moment in binned_times]
-    sigma = estimate_noise_level(binned_values)
+    sigma = noise_from_diffs(binned_values)
     start = (onset - origin) / span
     end = (finish - origin) / span
     width = end - start
@@ -1526,7 +1560,7 @@ def refine_spike_onset(times, values, model, noise):
                     max(0, min(1, (moment - left) / (peak - left), (right - moment) / (right - second_peak)))
                     for moment in normalised
                 ]
-                fitted = fit_weighted_line(binned_values, weights, design, sigma)
+                fitted = huber_line_fit(binned_values, weights, design, sigma)
                 if fitted:
                     extra = 0 if triangular else sigma * sigma * math.log(max(8, sum(weights)))
                     cache[key] = fitted[0] + extra
@@ -1556,14 +1590,14 @@ def refine_spike_onset(times, values, model, noise):
                     )
         starting.sort(key=loss)
         step_size = max(0.003, width * 0.07)
-        refined = nelder_mead_minimize(loss, starting[0], [step_size] * len(starting[0]), 65)
+        refined = nelder_mead(loss, starting[0], [step_size] * len(starting[0]), 65)
         score = loss(refined)
         if score < best[0]:
             best = (score, origin + refined[0] * span)
     return best[1]
 
 
-def fit_log_space_line(values, weights, design, noise, raw_values, initial_weights=None):
+def log_space_line_fit(values, weights, design, noise, raw_values, initial_weights=None):
     """Fit ``raw = intercept + slope * design`` in log space.
 
     The raw values are related to the log-space values by a power of
@@ -1612,7 +1646,7 @@ def fit_log_space_line(values, weights, design, noise, raw_values, initial_weigh
     )
 
 
-def refine_rise_by_ramp_fit(times, values, model, noise):
+def refine_rise_ramp(times, values, model, noise):
     """Refine a rise onset by fitting a power-law ramp directly.
 
     The onset and the exponent are optimised together by the simplex
@@ -1620,8 +1654,8 @@ def refine_rise_by_ramp_fit(times, values, model, noise):
     straight line) and the original-space values (where the same rise
     is fitted through a log-space loss).  Each domain carries a small
     complexity penalty, and a golden-section search over the onset is
-    run for the exponents 0.5, 1 and 2 as well.  Returns the best onset
-    found, in days.
+    run for the exponents 0.5, 1 and 2 as well.  Returns the best
+    onset found, in days.
     """
     _, _, onset, _, exponent, _, amplitude = model
     span = times[-1] - times[0]
@@ -1639,20 +1673,20 @@ def refine_rise_by_ramp_fit(times, values, model, noise):
         normalised = []
         binned_values = []
         weights = []
-        typical = median_of([len(group) for group in groups.values()])
+        typical = mid_value([len(group) for group in groups.values()])
         cap = max(2, typical * 3)
         for group in groups.values():
             normalised.append((sum(moment for moment, _ in group) / len(group) - origin) / span)
             group_values = [value for _, value in group]
-            centre = median_of(group_values)
-            tolerance = max(0.025, 4 * robust_spread(group_values, centre))
+            centre = mid_value(group_values)
+            tolerance = max(0.025, 4 * mad_scale(group_values, centre))
             binned_values.append(
                 sum(max(centre - tolerance, min(centre + tolerance, value)) for value in group_values) / len(group_values)
             )
             weights.append(min(cap, len(group)) / max(1, typical))
-    sigma = estimate_noise_level(binned_values)
+    sigma = noise_from_diffs(binned_values)
     penalty = max(sigma, 0.006) ** 2
-    centre = median_of(binned_values)
+    centre = mid_value(binned_values)
     raw_values = [10 ** max(-12, min(12, value - centre)) for value in binned_values]
     initial_weights = [weight / max(value * value, 1e-24) for weight, value in zip(weights, raw_values)]
     cache = {}
@@ -1669,9 +1703,9 @@ def refine_rise_by_ramp_fit(times, values, model, noise):
                 for moment in normalised
             ]
             if in_log_space:
-                loss = fit_log_space_line(binned_values, weights, design, sigma, raw_values, initial_weights)
+                loss = log_space_line_fit(binned_values, weights, design, sigma, raw_values, initial_weights)
             else:
-                fitted = fit_weighted_line(binned_values, weights, design, sigma)
+                fitted = huber_line_fit(binned_values, weights, design, sigma)
                 loss = fitted[0] if fitted else None
             if loss is not None:
                 cache[key] = loss + 0.5 * penalty * math.log(exponent_value) ** 2
@@ -1692,7 +1726,7 @@ def refine_rise_by_ramp_fit(times, values, model, noise):
             return score(candidate, in_log_space)
 
         seed = min(seeds, key=evaluate)
-        refined = nelder_mead_minimize(evaluate, seed, (0.025, 0.18), 36)
+        refined = nelder_mead(evaluate, seed, (0.025, 0.18), 36)
         complexity = penalty * math.log(max(8, sum(weights)))
         domain_cost = penalty * 4 if in_log_space else 0
         loss = evaluate(refined) + complexity + domain_cost
@@ -1726,7 +1760,7 @@ def refine_rise_by_ramp_fit(times, values, model, noise):
     return origin + best[1] * span
 
 
-def refine_two_stage_rise(times, values, model, noise, check_only=False):
+def refine_two_stage(times, values, model, noise, check_only=False):
     """Refine the onset of a two-stage (or strongly curved) rise.
 
     The two-stage model is two hinges: a first slope starting at the
@@ -1737,7 +1771,7 @@ def refine_two_stage_rise(times, values, model, noise, check_only=False):
     rise fit (used to decide whether a curved rise is genuine); the
     function then returns None instead of the onset.
     """
-    binned_times, binned_values, weights = bin_time_series(times, values, 512)
+    binned_times, binned_values, weights = bin_series(times, values, 512)
     origin = binned_times[0]
     span = binned_times[-1] - origin
     if span <= 0:
@@ -1802,10 +1836,10 @@ def refine_two_stage_rise(times, values, model, noise, check_only=False):
     )
     if not math.isfinite(best[0]):
         return None if check_only else model[2]
-    refined = nelder_mead_minimize(lambda point: two_stage_loss(*point), best[1:], (0.02, 0.02), 45)
+    refined = nelder_mead(lambda point: two_stage_loss(*point), best[1:], (0.02, 0.02), 45)
     if check_only:
-        design = build_model_vector(binned_times, 'rise', model[2], shape=model[4])
-        fitted = fit_weighted_line(binned_values, weights, design, noise)
+        design = model_design(binned_times, 'rise', model[2], shape=model[4])
+        fitted = huber_line_fit(binned_values, weights, design, noise)
         loss = two_stage_loss(*refined)
         if not fitted or loss > 0.18 * fitted[0]:
             return None
@@ -1814,26 +1848,28 @@ def refine_two_stage_rise(times, values, model, noise, check_only=False):
     return origin + refined[0] * span
 
 
-def first_onset_refinement(times, values, model, noise, off_intervals=()):
-    """First refinement of a model's onset, dispatching by model kind.
+def first_refine_onset(times, values, model, noise, off_intervals=()):
+    """First refinement of a model's onset, dispatching by model
+    kind.
 
     Two-stage models go to the two-stage fitter.  A steep rise in a
-    quiet series is first checked against the two-stage fitter.  A rise
-    in a long or quiet series goes to the ramp fitter.  Steps and boxes
-    are refined by scanning for the first crossing of the mid-level
-    near the onset.  Pulses go to the pulse fitter.  Anything else is
-    refined by a grid search over nearby onsets (and nearby exponents
-    for rises), followed by two rounds of local zooming.
+    quiet series is first checked against the two-stage fitter.  A
+    rise in a long or quiet series goes to the ramp fitter.  Steps and
+    boxes are refined by scanning for the first crossing of the
+    mid-level near the onset.  Pulses go to the pulse fitter.
+    Anything else is refined by a grid search over nearby onsets (and
+    nearby exponents for rises), followed by two rounds of local
+    zooming.
     """
     _, kind, onset, end, shape, base, amplitude = model
     if kind == 'two':
-        return refine_two_stage_rise(times, values, model, noise)
+        return refine_two_stage(times, values, model, noise)
     if kind == 'rise' and noise <= 0.009 and model[4] >= 1.5:
-        two_stage = refine_two_stage_rise(times, values, model, noise, True)
+        two_stage = refine_two_stage(times, values, model, noise, True)
         if two_stage is not None:
             return two_stage
     if kind == 'rise' and (len(times) >= 200 or noise < 0.012 or times[-1] - times[0] >= 120):
-        return refine_rise_by_ramp_fit(times, values, model, noise)
+        return refine_rise_ramp(times, values, model, noise)
     if kind in ('step', 'box'):
         mid_level = base + amplitude / 2
         split = bisect.bisect_left(times, onset)
@@ -1842,7 +1878,7 @@ def first_onset_refinement(times, values, model, noise, off_intervals=()):
         for index in range(max(1, split - radius), min(len(times) - 2, split + radius) + 1):
             left = values[max(0, index - 3):index]
             right = values[index:index + 3]
-            if median_of(left) < mid_level <= median_of(right) and values[index] >= mid_level:
+            if mid_value(left) < mid_level <= mid_value(right) and values[index] >= mid_level:
                 crossings.append(index)
         if crossings:
             chosen = min(crossings, key=lambda index: abs((times[index - 1] + times[index]) / 2 - onset))
@@ -1851,9 +1887,9 @@ def first_onset_refinement(times, values, model, noise, off_intervals=()):
             return (times[chosen - 1] + times[chosen]) / 2
         return onset
     if kind == 'pulse':
-        return refine_spike_onset(times, values, model, noise)
+        return refine_spike_start(times, values, model, noise)
 
-    binned_times, binned_values, weights = bin_time_series(
+    binned_times, binned_values, weights = bin_series(
         times, values, 1536 if kind in ('rise', 'two') and len(times) >= 10000 else 768
     )
     span = times[-1] - times[0]
@@ -1871,8 +1907,8 @@ def first_onset_refinement(times, values, model, noise, off_intervals=()):
         if candidate >= times[-1] or (end is not None and candidate >= end):
             continue
         for exponent_value in exponents:
-            fitted = fit_weighted_line(
-                binned_values, weights, build_model_vector(binned_times, kind, candidate, end, exponent_value), noise
+            fitted = huber_line_fit(
+                binned_values, weights, model_design(binned_times, kind, candidate, end, exponent_value), noise
             )
             score = fitted[0] + (exponent_penalty if exponent_value != shape else 0.0) if fitted else float('inf')
             if fitted and fitted[2] >= max(0.025, noise) and score < best[0]:
@@ -1883,8 +1919,8 @@ def first_onset_refinement(times, values, model, noise, off_intervals=()):
         centre = best[1]
         for candidate in (centre + scale * shift / 4 for shift in range(-4, 5)):
             if times[0] <= candidate < times[-1]:
-                fitted = fit_weighted_line(
-                    binned_values, weights, build_model_vector(binned_times, kind, candidate, end, best_exponent), noise
+                fitted = huber_line_fit(
+                    binned_values, weights, model_design(binned_times, kind, candidate, end, best_exponent), noise
                 )
                 score = fitted[0] + (exponent_penalty if best_exponent != shape else 0.0) if fitted else float('inf')
                 if fitted and score < best[0]:
@@ -1893,16 +1929,16 @@ def first_onset_refinement(times, values, model, noise, off_intervals=()):
     return best[1]
 
 
-def extrapolate_rise_onset(times, values, model, noise, current_onset):
+def extrapolate_rise_start(times, values, model, noise, current_onset):
     """Extrapolate a slow rise's onset back to the baseline.
 
     The fitted ramp is extrapolated backwards until it meets the
     baseline level.  This corrects the lag of a threshold-crossing
     onset on a shallow slope, but the extrapolation is only trusted
     when the extrapolated shape is close to the model's shape and the
-    loss is not much worse than the loss at the current onset; in that
-    case the extrapolated onset is returned, otherwise the current one
-    is kept.
+    loss is not much worse than the loss at the current onset; in
+    that case the extrapolated onset is returned, otherwise the
+    current one is kept.
     """
     count = len(times)
     span = times[-1] - times[0]
@@ -1914,9 +1950,9 @@ def extrapolate_rise_onset(times, values, model, noise, current_onset):
     normalised = [(moment - origin) / span for moment in times]
     unit_weights = [1.0] * count
     amplitude = model[6]
-    sigma = estimate_noise_level(values)
+    sigma = noise_from_diffs(values)
     penalty = max(sigma, 0.006) ** 2 * math.log(count)
-    centre = median_of(values)
+    centre = mid_value(values)
     raw_values = [10 ** max(-12, min(12, value - centre)) for value in values]
     inverse_weights = [1 / max(value * value, 1e-24) for value in raw_values]
 
@@ -1929,9 +1965,9 @@ def extrapolate_rise_onset(times, values, model, noise, current_onset):
             for moment in normalised
         ]
         if in_log_space:
-            loss = fit_log_space_line(values, unit_weights, design, sigma, raw_values, inverse_weights)
+            loss = log_space_line_fit(values, unit_weights, design, sigma, raw_values, inverse_weights)
             return loss if loss is not None else float('inf')
-        fitted = fit_weighted_line(values, unit_weights, design, sigma)
+        fitted = huber_line_fit(values, unit_weights, design, sigma)
         return fitted[0] if fitted else float('inf')
 
     def minimise_for(exponent_value, in_log_space):
@@ -1984,16 +2020,16 @@ def extrapolate_rise_onset(times, values, model, noise, current_onset):
     return current_onset
 
 
-def fast_log_space_fit(weights, design, noise, raw_values, initial_weights):
-    """Fast log-space line fit, mirroring :func:`fit_log_space_line`
+def quick_log_fit(weights, design, noise, raw_values, initial_weights):
+    """Fast log-space line fit, mirroring :func:`log_space_line_fit`
     but in a single pass with an explicit Huber reweighting.
 
     The first fit uses ``initial_weights``; the second pass reweights
     each point by the inverse square of its predicted raw value times
-    a Huber factor on the log residual.  The returned loss is the Huber
-    loss of the final fit's log residuals under the original weights.
-    Returns None when the design has no variance or the fit is not
-    positive.
+    a Huber factor on the log residual.  The returned loss is the
+    Huber loss of the final fit's log residuals under the original
+    weights.  Returns None when the design has no variance or the fit
+    is not positive.
     """
     huber_limit = max(0.035, 2.5 * noise)
     total_weight = sum_x = sum_y = sum_xx = sum_xy = 0.0
@@ -2038,9 +2074,9 @@ def fast_log_space_fit(weights, design, noise, raw_values, initial_weights):
     return loss
 
 
-def fast_ramp_fit(times, values, model):
-    """Fast ramp fit for a rise onset, used when the shape is close to
-    linear (exponent between 0.7 and 1.0).
+def quick_ramp_fit(times, values, model):
+    """Fast ramp fit for a rise onset, used when the shape is close
+    to linear (exponent between 0.7 and 1.0).
 
     The onset and exponent are optimised together by the simplex
     method, with a golden-section search over the onset for the
@@ -2057,11 +2093,11 @@ def fast_ramp_fit(times, values, model):
         binned_values = values
         weights = [1.0] * count
     else:
-        binned_times, binned_values, weights = bin_time_series(times, values, bin_limit)
+        binned_times, binned_values, weights = bin_series(times, values, bin_limit)
         normalised = [(moment - start_time) / span for moment in binned_times]
-    sigma = estimate_noise_level(binned_values)
+    sigma = noise_from_diffs(binned_values)
     penalty = max(sigma, 0.006) ** 2
-    centre = median_of(binned_values)
+    centre = mid_value(binned_values)
     raw_values = [10.0 ** max(-12.0, min(12.0, value - centre)) for value in binned_values]
     initial_weights = [weight / max(value * value, 1e-24) for weight, value in zip(weights, raw_values)]
     cache = {}
@@ -2078,9 +2114,9 @@ def fast_ramp_fit(times, values, model):
                 for moment in normalised
             ]
             if in_log_space:
-                loss = fast_log_space_fit(weights, design, sigma, raw_values, initial_weights)
+                loss = quick_log_fit(weights, design, sigma, raw_values, initial_weights)
             else:
-                fitted = fit_weighted_line(binned_values, weights, design, sigma)
+                fitted = huber_line_fit(binned_values, weights, design, sigma)
                 loss = fitted[0] if fitted else None
             if loss is not None:
                 cache[key] = loss + 0.5 * penalty * math.log(exponent_value) ** 2
@@ -2105,7 +2141,7 @@ def fast_ramp_fit(times, values, model):
             return score(candidate, in_log_space)
 
         seed = min(seeds, key=evaluate)
-        refined = nelder_mead_minimize(evaluate, seed, (0.025, 0.18), 28)
+        refined = nelder_mead(evaluate, seed, (0.025, 0.18), 28)
         domain_cost = 1.0 * penalty if in_log_space else 0.0
         loss = evaluate(refined) + complexity + domain_cost
         if loss < best[0]:
@@ -2139,14 +2175,14 @@ def fast_ramp_fit(times, values, model):
     return start_time + best[1] * span
 
 
-def choose_between_onset_candidates(times, values, early_onset, late_onset, amplitude):
+def pick_onset_candidate(times, values, early_onset, late_onset, amplitude):
     """Choose between an early (extrapolated) onset and a later one.
 
     When the two onsets are close, or there is too little data before
     them, the early one is kept.  Otherwise both onsets are scored by
     fitting a constant-plus-ramp model on the data up to 30% past the
-    late onset, over several exponents; the late onset is returned only
-    when the early one is materially worse by that score.
+    late onset, over several exponents; the late onset is returned
+    only when the early one is materially worse by that score.
     """
     if late_onset - early_onset <= 4:
         return early_onset
@@ -2154,8 +2190,8 @@ def choose_between_onset_candidates(times, values, early_onset, late_onset, ampl
     late_index = bisect.bisect_left(times, late_onset)
     if early_index < 8 or late_index - early_index < 5 or amplitude < 0.15:
         return early_onset
-    baseline = median_of(values[:early_index])
-    sigma = max(0.006, robust_spread(values[:early_index], baseline))
+    baseline = mid_value(values[:early_index])
+    sigma = max(0.006, mad_scale(values[:early_index], baseline))
     cut = bisect.bisect_right(times, late_onset + 0.30 * (times[-1] - late_onset))
     if cut - late_index < 5:
         return early_onset
@@ -2195,34 +2231,34 @@ def choose_between_onset_candidates(times, values, early_onset, late_onset, ampl
     return early_onset
 
 
-def refine_onset(times, values, model, noise, off_intervals=()):
+def settle_onset(times, values, model, noise, off_intervals=()):
     """Refine a model's onset to its final value, in days.
 
-    For a near-linear rise in a series of moderate size, the fast ramp
-    fit is tried first and cross-checked against the ordinary first
-    refinement: when the ramp fit is far earlier than the ordinary
-    onset and the amplitude is large, the ordinary onset is kept; the
-    two are otherwise reconciled by
-    :func:`choose_between_onset_candidates`.  A large-amplitude rise
-    outside that shape range goes straight to the first refinement.
-    Every other model is refined once and then extrapolated, with the
+    For a near-linear rise in a series of moderate size, the fast
+    ramp fit is tried first and cross-checked against the ordinary
+    first refinement: when the ramp fit is far earlier than the
+    ordinary onset and the amplitude is large, the ordinary onset is
+    kept; the two are otherwise reconciled by
+    :func:`pick_onset_candidate`.  A large-amplitude rise outside
+    that shape range goes straight to the first refinement.  Every
+    other model is refined once and then extrapolated, with the
     extrapolation rejected when it moves the onset too far back for a
     large-amplitude, sub-linear rise.  Note there is deliberately no
-    blanket cap on how far the onset may move: the choice is made from
-    the shape of the data.
+    blanket cap on how far the onset may move: the choice is made
+    from the shape of the data.
     """
     if model[1] == 'rise' and 35 <= len(times) <= 1600 and times[-1] - times[0] <= 730:
         shape, amplitude = model[4], model[6]
         if 0.7 <= shape <= 1.0:
-            ramp_onset = fast_ramp_fit(times, values, model)
-            ordinary_onset = first_onset_refinement(times, values, model, noise, off_intervals)
+            ramp_onset = quick_ramp_fit(times, values, model)
+            ordinary_onset = first_refine_onset(times, values, model, noise, off_intervals)
             if shape < 1.0 and amplitude >= 0.6 and ordinary_onset - ramp_onset > max(4.0, 0.12 * (times[-1] - times[0])):
                 return ordinary_onset
-            return choose_between_onset_candidates(times, values, ramp_onset, ordinary_onset, amplitude)
+            return pick_onset_candidate(times, values, ramp_onset, ordinary_onset, amplitude)
         if amplitude >= 0.6:
-            return first_onset_refinement(times, values, model, noise, off_intervals)
-    onset = first_onset_refinement(times, values, model, noise, off_intervals)
-    extrapolated = extrapolate_rise_onset(times, values, model, noise, onset)
+            return first_refine_onset(times, values, model, noise, off_intervals)
+    onset = first_refine_onset(times, values, model, noise, off_intervals)
+    extrapolated = extrapolate_rise_start(times, values, model, noise, onset)
     if (
         model[1] == 'rise'
         and model[4] < 1.0
@@ -2233,24 +2269,33 @@ def refine_onset(times, values, model, noise, off_intervals=()):
     return extrapolated
 
 
-def detect_edge_step(times, values):
+def find_edge_step(times, values):
     """Detect a step that sits very near the start or the end of the
     series, where the general model search has too little data on one
     side to see it.  A candidate split is accepted when the two sides
     are flat, the jump is large, almost no reading sits on the wrong
     side of the mid-level, and the readings immediately around the
-    split are all on the correct side.  Returns the split time or None.
+    split are all on the correct side.  Returns the split time or
+    None.
+
+    Confirmation gate (Patch D, anchor 1): a step is only a confirmed
+    change when at least six readings precede it spanning at least
+    ten days, so splits before the sixth reading are never tried and
+    any split whose preceding readings span less than ten days is
+    skipped.
     """
     count = len(times)
     if count < 15:
         return None
-    for split in list(range(3, min(12, count - 6))) + list(range(max(3, count - 12), count - 5)):
-        if median_of(values[split:split + 4]) - median_of(values[max(0, split - 3):split]) < 0.055:
+    for split in list(range(6, min(12, count - 6))) + list(range(max(6, count - 12), count - 5)):
+        if times[split - 1] - times[0] < 10.0:
             continue
-        before_level = median_of(values[:split])
-        after_level = median_of(values[split:])
+        if mid_value(values[split:split + 4]) - mid_value(values[max(0, split - 3):split]) < 0.055:
+            continue
+        before_level = mid_value(values[:split])
+        after_level = mid_value(values[split:])
         jump = after_level - before_level
-        if jump < max(0.055, 5 * robust_spread(values[:split], before_level), 5 * robust_spread(values[split:], after_level)):
+        if jump < max(0.055, 5 * mad_scale(values[:split], before_level), 5 * mad_scale(values[split:], after_level)):
             continue
         cut = (before_level + after_level) / 2
         if sum(value >= cut for value in values[:split]) > max(0, split // 20):
@@ -2262,36 +2307,36 @@ def detect_edge_step(times, values):
         if not all(value >= cut for value in values[split:split + min(4, count - split)]):
             continue
         first_half = max(1, split // 2)
-        if abs(median_of(values[:first_half]) - median_of(values[first_half:split])) > jump * 0.2:
+        if abs(mid_value(values[:first_half]) - mid_value(values[first_half:split])) > jump * 0.2:
             continue
         middle = split + (count - split) // 2
-        if abs(median_of(values[split:middle]) - median_of(values[middle:])) > jump * 0.2:
+        if abs(mid_value(values[split:middle]) - mid_value(values[middle:])) > jump * 0.2:
             continue
         return (times[split - 1] + times[split]) / 2
     return None
 
 
-def detect_abrupt_step(times, values, weights, noise, late_model=None):
+def find_abrupt_step(times, values, weights, noise, late_model=None):
     """Detect a clear abrupt step from the candidate split points.
 
     Without ``late_model`` this accepts any large, clean step.  With
-    ``late_model`` (a rise or two-stage model that the search preferred)
-    it only accepts a step in the last quarter of the series, with a
-    modest amplitude, whose step fit is almost as good as the late
-    model's loss.  Returns a model tuple in the same format as the
-    search, or None.
+    ``late_model`` (a rise or two-stage model that the search
+    preferred) it only accepts a step in the last quarter of the
+    series, with a modest amplitude, whose step fit is almost as good
+    as the late model's loss.  Returns a model tuple in the same
+    format as the search, or None.
     """
     count = len(values)
     if count < 9:
         return None
-    step_seeds, _ = candidate_split_points(times, values, weights)
+    step_seeds, _ = split_candidates(times, values, weights)
     for _, split in step_seeds:
         if split < 4 or count - split < 4:
             continue
         before = values[:split]
         after = values[split:]
-        before_level = median_of(before)
-        after_level = median_of(after)
+        before_level = mid_value(before)
+        after_level = mid_value(after)
         jump = after_level - before_level
         if late_model is not None:
             if (
@@ -2304,8 +2349,8 @@ def detect_abrupt_step(times, values, weights, noise, late_model=None):
         elif jump < max(0.045, 2.5 * noise):
             continue
         window = min(6, max(3, min(split, count - split) // 3))
-        local_jump = median_of(after[:window]) - median_of(before[-window:])
-        edge_jump = median_of(after[:2]) - median_of(before[-2:])
+        local_jump = mid_value(after[:window]) - mid_value(before[-window:])
+        edge_jump = mid_value(after[:2]) - mid_value(before[-2:])
         if late_model is None:
             if local_jump < 0.60 * jump or edge_jump < 0.65 * jump:
                 continue
@@ -2315,12 +2360,12 @@ def detect_abrupt_step(times, values, weights, noise, late_model=None):
             0.016, (0.35 if late_model is not None else 0.24) * jump, noise
         )
         if max(
-            abs(median_of(before[:split // 2]) - median_of(before[split // 2:])),
-            abs(median_of(after[:len(after) // 2]) - median_of(after[len(after) // 2:])),
+            abs(mid_value(before[:split // 2]) - mid_value(before[split // 2:])),
+            abs(mid_value(after[:len(after) // 2]) - mid_value(after[len(after) // 2:])),
         ) > flatness_limit:
             continue
         spread_limit = max(0.022, (0.48 if late_model is not None else 0.30) * jump)
-        if max(robust_spread(before, before_level), robust_spread(after, after_level)) > spread_limit:
+        if max(mad_scale(before, before_level), mad_scale(after, after_level)) > spread_limit:
             continue
         cut = (before_level + after_level) / 2
         allowed = 0.20 if late_model is not None else 0.10
@@ -2329,7 +2374,7 @@ def detect_abrupt_step(times, values, weights, noise, late_model=None):
         if sum(value < cut for value in after) > max(1, allowed * (count - split)):
             continue
         if late_model is not None:
-            fitted = fit_weighted_line(
+            fitted = huber_line_fit(
                 values, weights, [float(index >= split) for index in range(count)], noise
             )
             if fitted is None:
@@ -2340,7 +2385,7 @@ def detect_abrupt_step(times, values, weights, noise, late_model=None):
     return None
 
 
-def refine_step_from_raw_window(times, values, approx_time, low_level, high_level, off_intervals=()):
+def refine_step_in_window(times, values, approx_time, low_level, high_level, off_intervals=()):
     """Refine a step onset from the raw readings around it.
 
     The readings in a window around the approximate onset are clipped
@@ -2394,7 +2439,7 @@ def refine_step_from_raw_window(times, values, approx_time, low_level, high_leve
     return 0.5 * (left_time + right_time), refined_low, refined_high
 
 
-def ordinary_least_squares_trend(moments, values):
+def ols_trend(moments, values):
     """Fit a straight line to ``values`` over ``moments`` and return
     ``(slope, total_change, t_statistic)``.  The standard error uses
     the larger of the residual variance and the squared robust spread
@@ -2415,12 +2460,12 @@ def ordinary_least_squares_trend(moments, values):
     intercept = mean_value - slope * mean_time
     residuals = [value - (intercept + slope * moment) for moment, value in zip(moments, values)]
     residual_sum = sum(item * item for item in residuals)
-    variance = max(residual_sum / max(1, count - 2), robust_spread(residuals) ** 2)
+    variance = max(residual_sum / max(1, count - 2), mad_scale(residuals) ** 2)
     standard_error = math.sqrt(max(variance, 1e-12) / sum_tt)
     return slope, slope * (moments[-1] - moments[0]), slope / standard_error
 
 
-def detect_late_small_step(times, values, weights, noise, all_times, cleaned, model, off_intervals):
+def find_late_small_step(times, values, weights, noise, all_times, cleaned, model, off_intervals):
     """Detect a small step late in the series that the model search
     mistook for a rise.
 
@@ -2432,13 +2477,13 @@ def detect_late_small_step(times, values, weights, noise, all_times, cleaned, mo
     no large spread).  Returns the onset time or None.
     """
     span = times[-1] - times[0]
-    step_seeds, _ = candidate_split_points(times, values, weights)
+    step_seeds, _ = split_candidates(times, values, weights)
     if not step_seeds:
         return None
     _, split = step_seeds[0]
     if times[split] < times[0] + 0.65 * span or len(times) - split < 5:
         return None
-    fitted = fit_weighted_line(
+    fitted = huber_line_fit(
         values, weights, [float(index >= split) for index in range(len(times))], noise
     )
     if not fitted:
@@ -2448,7 +2493,7 @@ def detect_late_small_step(times, values, weights, noise, all_times, cleaned, mo
         return None
     if loss > 1.12 * model[0]:
         return None
-    onset, _, _ = refine_step_from_raw_window(
+    onset, _, _ = refine_step_in_window(
         all_times, cleaned, (times[split - 1] + times[split]) / 2, base, base + jump, off_intervals
     )
     width = min(max(7.0, 0.15 * span), 0.5 * (onset - all_times[0]), 0.5 * (all_times[-1] - onset))
@@ -2456,30 +2501,30 @@ def detect_late_small_step(times, values, weights, noise, all_times, cleaned, mo
     after = [value for moment, value in zip(all_times, cleaned) if onset <= moment <= onset + width]
     if len(before) < 3 or len(after) < 3:
         return None
-    if median_of(after) - median_of(before) < 0.58 * jump:
+    if mid_value(after) - mid_value(before) < 0.58 * jump:
         return None
     tail = [(moment, value) for moment, value in zip(times, values) if moment >= onset]
     if len(tail) < 6:
         return None
     tail_times, tail_values = zip(*tail[max(1, len(tail) // 10):])
-    _, gain, statistic = ordinary_least_squares_trend(tail_times, tail_values)
+    _, gain, statistic = ols_trend(tail_times, tail_values)
     if gain > max(0.035, 0.28 * jump) and statistic > 2.2:
         return None
     half = len(tail_values) // 2
-    if robust_spread(tail_values) > max(0.022, 0.40 * jump):
+    if mad_scale(tail_values) > max(0.022, 0.40 * jump):
         return None
-    if abs(median_of(tail_values[:half]) - median_of(tail_values[half:])) > max(0.035, 0.24 * jump, 1.5 * noise):
+    if abs(mid_value(tail_values[:half]) - mid_value(tail_values[half:])) > max(0.035, 0.24 * jump, 1.5 * noise):
         return None
     return onset
 
 
-def is_only_mild_drift(values, model):
+def only_mild_drift(values, model):
     """Check whether a fitted change is only a mild drift.
 
     The change is a mild drift when the fitted amplitude, the spread
-    between the top and bottom deciles, and the difference between the
-    first and last tenths of the series are all at most 0.065 in log
-    space.  Only step, rise and two-stage models can be a drift.
+    between the top and bottom deciles, and the difference between
+    the first and last tenths of the series are all at most 0.065 in
+    log space.  Only step, rise and two-stage models can be a drift.
     """
     if model[1] not in ('step', 'rise', 'two'):
         return False
@@ -2487,11 +2532,11 @@ def is_only_mild_drift(values, model):
     count = len(ordered)
     tenth = max(2, count // 10)
     contrast = ordered[count - 1 - tenth] - ordered[tenth]
-    edge = median_of(values[-tenth:]) - median_of(values[:tenth])
+    edge = mid_value(values[-tenth:]) - mid_value(values[:tenth])
     return max(contrast, edge, model[6]) <= 0.065
 
 
-def find_short_isolated_spike(times, values, off_intervals):
+def find_short_spike(times, values, off_intervals):
     """Find a single short spike in a long series.
 
     Only applies to series of at least 20 readings.  Long series
@@ -2506,12 +2551,12 @@ def find_short_isolated_spike(times, values, off_intervals):
     span = times[-1] - times[0]
     if count < 20 or (span >= 300 and count < 60):
         return None
-    baseline = median_of(values)
-    sigma = max(0.009, robust_spread(values, baseline))
+    baseline = mid_value(values)
+    sigma = max(0.009, mad_scale(values, baseline))
     threshold = baseline + max(0.11, 4.5 * sigma)
     elevated = [
         (start, end)
-        for start, end, flag in consecutive_segments([value > threshold for value in values])
+        for start, end, flag in runs_of([value > threshold for value in values])
         if flag and end - start >= 3
     ]
     if len(elevated) != 1:
@@ -2526,26 +2571,26 @@ def find_short_isolated_spike(times, values, off_intervals):
         # (at most eight readings) with a strong amplitude, so a
         # broad hump or a weak wobble still does not qualify.
         duration_limit = 0.12 * span
-        if end - start > 8 or median_of(values[start:end]) - baseline < max(0.20, 8 * sigma):
+        if end - start > 8 or mid_value(values[start:end]) - baseline < max(0.20, 8 * sigma):
             return None
     if times[end - 1] - times[start] > duration_limit:
         return None
-    amplitude = median_of(values[start:end]) - baseline
+    amplitude = mid_value(values[start:end]) - baseline
     before = values[max(0, start - 15):start]
     after = values[end:min(count, end + 15)]
     if max(
-        abs(median_of(before) - baseline),
-        abs(median_of(after) - baseline),
-        robust_spread(before),
-        robust_spread(after),
+        abs(mid_value(before) - baseline),
+        abs(mid_value(after) - baseline),
+        mad_scale(before),
+        mad_scale(after),
     ) > 0.25 * amplitude:
         return None
     if any(times[start - 1] <= first <= second <= times[start] for first, second in off_intervals):
         return None
-    return snap_onset_after_gap(times, (times[start - 1] + times[start]) / 2, off_intervals)
+    return snap_onset_past_gap(times, (times[start - 1] + times[start]) / 2, off_intervals)
 
 
-def fit_settled_ramp(times, values, noise):
+def fit_level_ramp(times, values, noise):
     """Fit a finite upward ramp between two observed stable levels.
 
     A rise that climbs from one flat level to another and then stays
@@ -2553,8 +2598,8 @@ def fit_settled_ramp(times, values, noise):
     itself, and its start is the onset.  The ramp is fitted on the
     original (linear) value scale, where a steady climb is a straight
     line, and accepted only when the two end levels are tight, the
-    ramp occupies a sensible fraction of the series, the residuals are
-    small, and the tail after the ramp is flat.  Returns
+    ramp occupies a sensible fraction of the series, the residuals
+    are small, and the tail after the ramp is flat.  Returns
     ``(start, end, amplitude)`` or None.
     """
     count = len(times)
@@ -2562,12 +2607,12 @@ def fit_settled_ramp(times, values, noise):
         return None
     span = times[-1] - times[0]
     head = max(5, count // 6)
-    low = median_of(values[:head])
-    high = median_of(values[-head:])
+    low = mid_value(values[:head])
+    high = mid_value(values[-head:])
     amplitude = high - low
     if amplitude < max(0.10, 8 * noise):
         return None
-    if max(robust_spread(values[:head], low), robust_spread(values[-head:], high)) > 0.10 * amplitude:
+    if max(mad_scale(values[:head], low), mad_scale(values[-head:], high)) > 0.10 * amplitude:
         return None
     first = bisect.bisect_left(times, times[0] + 0.08 * span)
     middle = [
@@ -2601,15 +2646,16 @@ def fit_settled_ramp(times, values, noise):
         abs(value - low - math.log10(1 + (10 ** amplitude - 1) * max(0.0, min(1.0, (moment - start) / (end - start)))))
         for moment, value in zip(times, values)
     ]
-    if median_of(residuals) > 0.65 * tolerance or sum(item <= tolerance for item in residuals) < 0.90 * count:
+    if mid_value(residuals) > 0.65 * tolerance or sum(item <= tolerance for item in residuals) < 0.90 * count:
         return None
-    if abs(ordinary_least_squares_trend(times[right:], values[right:])[0]) > max(0.025, 0.12 * amplitude):
+    if abs(ols_trend(times[right:], values[right:])[0]) > max(0.025, 0.12 * amplitude):
         return None
     return start, end, amplitude
 
 
-def find_first_settled_stage(times, values, noise):
-    """Detect an intermediate plateau before a later distinct increase.
+def find_first_plateau_stage(times, values, noise):
+    """Detect an intermediate plateau before a later distinct
+    increase.
 
     A two-stage rise climbs to a plateau, rests, then climbs again.
     The onset that matters is the start of the FIRST climb, not the
@@ -2625,29 +2671,29 @@ def find_first_settled_stage(times, values, noise):
         cut = bisect.bisect_right(times, times[0] + fraction * span)
         if cut < 24 or count - cut < 8:
             continue
-        stage = fit_settled_ramp(times[:cut], values[:cut], noise)
+        stage = fit_level_ramp(times[:cut], values[:cut], noise)
         if stage is None:
             continue
         start, _, amplitude = stage
         tail = max(5, count // 6)
-        later = median_of(values[-tail:])
-        before = median_of(values[cut - max(5, cut // 6):cut])
+        later = mid_value(values[-tail:])
+        before = mid_value(values[cut - max(5, cut // 6):cut])
         if later - before >= max(0.075, 0.45 * amplitude, 5 * noise):
             return start
     return None
 
 
-def sparse_linear_onset(times, values, model, noise, current_onset):
+def sparse_hinge_onset(times, values, model, noise, current_onset):
     """With few samples, prefer a simpler raw-linear hinge onset.
 
     A flexible power curve can overfit a sparsely sampled rise and
     pull the onset far too early.  When the series is short, the
-    fitted shape is near-linear, and the noise is non-trivial, a plain
-    hinge fitted on the raw (linear) scale is tried over a grid plus a
-    ternary refinement.  It is accepted only when its fit is
-    statistically indistinguishable from the power curve's fit and the
-    segment before the new onset is flat.  Returns the new onset or
-    the current one.
+    fitted shape is near-linear, and the noise is non-trivial, a
+    plain hinge fitted on the raw (linear) scale is tried over a grid
+    plus a ternary refinement.  It is accepted only when its fit is
+    statistically indistinguishable from the power curve's fit and
+    the segment before the new onset is flat.  Returns the new onset
+    or the current one.
     """
     count = len(times)
     if not 18 <= count <= 40 or model[1] != 'rise':
@@ -2658,18 +2704,18 @@ def sparse_linear_onset(times, values, model, noise, current_onset):
         return current_onset
     span = times[-1] - times[0]
     gaps = [later - earlier for earlier, later in zip(times, times[1:])]
-    if median_of(gaps) < 2:
+    if mid_value(gaps) < 2:
         return current_onset
     weights = [1.0] * count
-    centre = median_of(values)
+    centre = mid_value(values)
     raw = [10 ** (value - centre) for value in values]
     inverse = [1 / max(value * value, 1e-24) for value in raw]
 
     def hinge_loss(onset):
         if not times[0] <= onset < times[-1]:
             return float('inf')
-        design = build_model_vector(times, 'rise', onset, shape=1.0)
-        fitted = fit_log_space_line(values, weights, design, noise, raw, inverse)
+        design = model_design(times, 'rise', onset, shape=1.0)
+        fitted = log_space_line_fit(values, weights, design, noise, raw, inverse)
         return fitted if fitted is not None else float('inf')
 
     grid = [times[0] + span * step / 48 for step in range(43)]
@@ -2688,16 +2734,16 @@ def sparse_linear_onset(times, values, model, noise, current_onset):
     split = bisect.bisect_left(times, best)
     if split < 5 or count - split < 8:
         return current_onset
-    power_design = build_model_vector(times, 'rise', model[2], shape=model[4])
-    power_fit = fit_weighted_line(values, weights, power_design, noise)
+    power_design = model_design(times, 'rise', model[2], shape=model[4])
+    power_fit = huber_line_fit(values, weights, power_design, noise)
     if power_fit is None or hinge_loss(best) > power_fit[0] + noise * noise * math.log(count):
         return current_onset
-    if robust_spread(values[:split], median_of(values[:split])) > max(0.04, 1.5 * noise):
+    if mad_scale(values[:split], mid_value(values[:split])) > max(0.04, 1.5 * noise):
         return current_onset
     return best
 
 
-def find_recurring_spike_onset(times, values, off_intervals):
+def find_novel_spike_onset(times, values, off_intervals):
     """Find the onset of a new, isolated high state.
 
     A spike that sits on top of a level the series already visits
@@ -2727,9 +2773,9 @@ def find_recurring_spike_onset(times, values, off_intervals):
         groups = [ordered[low:high] for low, high in zip(edges, edges[1:])]
         if any(len(group) < 3 for group in groups):
             continue
-        centres = [median_of(group) for group in groups]
+        centres = [mid_value(group) for group in groups]
         if any(
-            upper - lower < max(0.06, 5 * max(robust_spread(first, lower), robust_spread(second, upper)))
+            upper - lower < max(0.06, 5 * max(mad_scale(first, lower), mad_scale(second, upper)))
             for lower, upper, first, second in zip(centres, centres[1:], groups, groups[1:])
         ):
             continue
@@ -2737,7 +2783,7 @@ def find_recurring_spike_onset(times, values, off_intervals):
             continue
         thresholds = [(ordered[cut - 1] + ordered[cut]) / 2 for cut in edges[1:-1]]
         states = [bisect.bisect_right(thresholds, value) for value in values]
-        segments = list(consecutive_segments(states))
+        segments = list(runs_of(states))
         top = band_count - 1
         events = [(start, end) for start, end, flag in segments if flag == top]
         if len(events) != 1:
@@ -2755,17 +2801,118 @@ def find_recurring_spike_onset(times, values, off_intervals):
             continue
         if any(times[start - 1] <= first <= second <= times[start] for first, second in off_intervals):
             continue
-        return snap_onset_after_gap(times, (times[start - 1] + times[start]) / 2, off_intervals)
+        return snap_onset_past_gap(times, (times[start - 1] + times[start]) / 2, off_intervals)
     return None
 
 
-def classify_vibration_series(timestamps, values):
+def is_stable_aba_return(times, values):
+    """Detect a stable return to an earlier high operating level
+    (Patch A).
+
+    The series visits a high level, drops to a lower level for a
+    well-established stretch, and then returns to the same high
+    level.  That is a return to an operating level the series already
+    had, not a new upward change, so the answer is no change.  A
+    brief high blip at the start (too few readings, too short a span
+    to count as an established plateau) does NOT qualify: such a
+    shape is indistinguishable from a genuine step whose recording
+    started during a short startup overshoot, and it is left alone.
+
+    Thresholds: the series needs at least 24 readings spanning at
+    least 30 days.  The two levels come from eight bisection rounds
+    starting at the 10th and 90th percentile values; the low side
+    needs at least 6 readings and the high side at least 12.  The gap
+    between the levels must clear both an absolute/noise floor and a
+    multiple of the within-level spread.  The topology must be
+    strictly high, low, high after majority smoothing, with at most
+    one reading in ten on the wrong side of the cut inside any
+    segment.  The first high stretch needs at least 8 readings
+    spanning at least 10 days, the low stretch at least 6 readings
+    spanning at least 10 days, and the second high stretch at least 6
+    readings spanning at least 10 days.  The two high stretches must
+    sit at the same level, each half must be flat, and the second
+    high stretch must not drift upward at its end.
+    """
+    count = len(times)
+    if count < 24 or times[-1] - times[0] < 30.0:
+        return False
+    noise = noise_from_diffs(values)
+    ordered = sorted(values)
+    low_c = ordered[int(0.10 * (count - 1))]
+    high_c = ordered[int(0.90 * (count - 1))]
+    split = 0
+    for _ in range(8):
+        cut = (low_c + high_c) / 2
+        split = bisect.bisect_right(ordered, cut)
+        if split <= 0 or split >= count:
+            return False
+        low_c = sorted_slice_mid(ordered, 0, split)
+        high_c = sorted_slice_mid(ordered, split, count)
+    if split < 6 or count - split < 12:
+        return False
+    gap = high_c - low_c
+    if gap < max(0.08, 4.0 * noise):
+        return False
+    if gap < 3.5 * max(mad_scale(ordered[:split], low_c), mad_scale(ordered[split:], high_c)):
+        return False
+    cut = (low_c + high_c) / 2
+    states = [1 if value >= cut else 0 for value in values]
+    smoothed = majority_smooth(states)
+    segments = list(runs_of(smoothed))
+    if len(segments) != 3 or [flag for _, _, flag in segments] != [1, 0, 1]:
+        return False
+    for start, end, flag in segments:
+        wrong = sum(state != flag for state in states[start:end])
+        if wrong > 0.10 * (end - start):
+            return False
+    (a_start, a_end, _), (b_start, b_end, _), (c_start, c_end, _) = segments
+    if a_end - a_start < 8 or times[a_end - 1] - times[a_start] < 10.0:
+        return False
+    if b_end - b_start < 6 or times[b_end - 1] - times[b_start] < 10.0:
+        return False
+    if c_end - c_start < 6 or times[c_end - 1] - times[c_start] < 10.0:
+        return False
+    level_a = mid_value(values[a_start:a_end])
+    level_c = mid_value(values[c_start:c_end])
+    if abs(level_c - level_a) > max(0.035, 0.15 * gap, 2.5 * noise):
+        return False
+    flat_limit = max(0.03, 0.18 * gap)
+    for start, end in ((a_start, a_end), (c_start, c_end)):
+        half = (start + end) // 2
+        if abs(mid_value(values[start:half]) - mid_value(values[half:end])) > flat_limit:
+            return False
+    spread_limit = max(0.04, 0.25 * gap)
+    if mad_scale(values[a_start:a_end], level_a) > spread_limit:
+        return False
+    if mad_scale(values[c_start:c_end], level_c) > spread_limit:
+        return False
+    quarter = max(1, (c_end - c_start) // 4)
+    if mid_value(values[c_end - quarter:c_end]) - mid_value(values[c_start:c_start + quarter]) > flat_limit:
+        return False
+    return True
+
+
+def has_confirmed_pre_onset(times, onset):
+    """Confirmation-evidence gate (Patch D).
+
+    A claimed change is only confirmed when at least six readings
+    precede the onset and those readings span at least ten days,
+    measured from the first reading of the series to the last reading
+    before the onset.  The span uses the last pre-onset reading
+    itself, not the onset time: a baseline packed into two days
+    followed by a long sampling gap does not certify a change.
+    """
+    split = bisect.bisect_left(times, onset)
+    return split >= 6 and times[split - 1] - times[0] >= 10.0
+
+
+def classify_series(timestamps, values):
     """Classify one vibration series.
 
     Returns ``(label, onset_time)``.  The pipeline is:
 
-    1.  Sort by time, convert values to log10, and reject series that
-        are too short, too brief, or perfectly flat.
+    1.  Sort by time, convert values to log10, and reject series
+        that are too short, too brief, or perfectly flat.
     2.  Remove floor readings (sensor off) and restart transients.
         Reject the series when too few active readings remain.
     3.  Apply rule C (a departure that exists only in the last few
@@ -2773,10 +2920,13 @@ def classify_vibration_series(timestamps, values):
     4.  Clean the active series: remove glitches, take out daily and
         weekly cycles, and normalise recurring operating levels and
         seasonal phase patterns.
-    5.  Look for a step at the very start or end, then search for the
-        best change model (with the late-step overrides for rises that
-        are really small late steps, and the mild-drift rejection).
-    6.  Refine the winning model's onset and clamp it into the series
+    5.  A stable return to an earlier high level is no change, and
+        any change without confirmation evidence is no change.
+    6.  Look for a step at the very start or end, then search for
+        the best change model (with the late-step overrides for rises
+        that are really small late steps, and the mild-drift
+        rejection).
+    7.  Refine the winning model's onset and clamp it into the series
         range.
     """
     if len(timestamps) != len(values):
@@ -2794,15 +2944,15 @@ def classify_vibration_series(timestamps, values):
     if max(log_values) == min(log_values):
         return NO_CHANGE
 
-    is_floor = detect_prefix_floor(times, log_values, detect_floor_readings(log_values))
+    is_floor = find_leading_floor(times, log_values, find_floor_mask(log_values))
     active_indices = [index for index, flag in enumerate(is_floor) if not flag]
     if len(active_indices) < 15:
         return NOT_ENOUGH_DATA
     if any(is_floor) and times[active_indices[-1]] - times[active_indices[0]] < 14:
         return NOT_ENOUGH_DATA
 
-    transient = mark_restart_recovery(
-        times, log_values, is_floor, mark_restart_transients(times, log_values, is_floor)
+    transient = flag_restart_recovery(
+        times, log_values, is_floor, flag_restart_transients(times, log_values, is_floor)
     )
     usable = [index for index in range(len(times)) if not is_floor[index] and not transient[index]]
     if len(usable) < 5:
@@ -2810,70 +2960,100 @@ def classify_vibration_series(timestamps, values):
     active_times = [times[index] for index in usable]
     active_values = [log_values[index] for index in usable]
 
-    if is_late_only_departure(active_times, active_values):
+    if tail_only_departure(active_times, active_values):
         return NOT_ENOUGH_DATA
 
-    cleaned = remove_isolated_glitches(active_values)
-    cycle_removed = remove_sparse_cycles(active_times, active_values)
+    cleaned = despike_isolated(active_values)
+    cycle_removed = strip_sparse_cycles(active_times, active_values)
     if cycle_removed is active_values:
         # The log-domain detector only sees cycles whose amplitude
         # scales with the level.  Try the absolute-amplitude variant
         # before falling back to level normalisation.
-        cycle_removed = remove_additive_cycle(active_times, active_values)
+        cycle_removed = strip_absolute_cycle(active_times, active_values)
     if cycle_removed is not active_values:
-        cleaned = remove_isolated_glitches(cycle_removed)
+        cleaned = despike_isolated(cycle_removed)
     else:
-        cleaned, _ = normalize_recurring_levels(active_times, cleaned)
-        cleaned = remove_seasonal_phase_pattern(active_times, cleaned)
+        cleaned, _ = collapse_recurring_levels(active_times, cleaned)
+        cleaned = strip_phase_pattern(active_times, cleaned)
+
+    # Patch A: a stable return to an earlier high operating level is
+    # no change, not a step.
+    if is_stable_aba_return(active_times, cleaned):
+        return NO_CHANGE
 
     off_intervals = [
         (times[start], times[end - 1])
-        for start, end, flag in consecutive_segments(is_floor)
+        for start, end, flag in runs_of(is_floor)
         if flag
     ]
 
-    edge = detect_edge_step(active_times, cleaned)
+    edge = find_edge_step(active_times, cleaned)
     if edge is not None:
-        return 'step_stable', snap_onset_after_gap(active_times, edge, off_intervals)
+        return 'step_stable', snap_onset_past_gap(active_times, edge, off_intervals)
 
-    binned_times, binned_values, binned_weights = bin_time_series(active_times, cleaned)
+    binned_times, binned_values, binned_weights = bin_series(active_times, cleaned)
     if len(binned_times) < 6:
         return NO_CHANGE
-    noise = estimate_noise_level(binned_values)
-    sharp_model = detect_abrupt_step(binned_times, binned_values, binned_weights, noise)
+    noise = noise_from_diffs(binned_values)
+    sharp_model = find_abrupt_step(binned_times, binned_values, binned_weights, noise)
     if sharp_model is not None:
         model = sharp_model
     else:
-        model = search_best_change_model(binned_times, binned_values, binned_weights, noise)
+        model = search_change_models(binned_times, binned_values, binned_weights, noise)
 
     late_override = False
     if sharp_model is None and model is not None and model[1] in ('rise', 'two'):
-        sharp_model = detect_abrupt_step(binned_times, binned_values, binned_weights, noise, model)
+        sharp_model = find_abrupt_step(binned_times, binned_values, binned_weights, noise, model)
         if sharp_model is not None:
             model = sharp_model
             late_override = True
     if sharp_model is None and model is not None and model[1] in ('rise', 'two'):
-        late_step = detect_late_small_step(
+        late_step = find_late_small_step(
             binned_times, binned_values, binned_weights, noise,
             active_times, cleaned, model, off_intervals,
         )
         if late_step is not None:
-            return 'step_stable', snap_onset_after_gap(active_times, late_step, off_intervals)
-    if model is not None and sharp_model is None and is_only_mild_drift(binned_values, model):
+            # Patch D, anchor 2: a late step without confirmation
+            # evidence is no change.
+            if not has_confirmed_pre_onset(active_times, late_step):
+                return NO_CHANGE
+            return 'step_stable', snap_onset_past_gap(active_times, late_step, off_intervals)
+    if model is not None and sharp_model is None and only_mild_drift(binned_values, model):
         return NO_CHANGE
 
     if model is None:
-        spike = find_short_isolated_spike(active_times, cleaned, off_intervals)
+        spike = find_short_spike(active_times, cleaned, off_intervals)
         if spike is None and cycle_removed is active_values:
-            spike = find_short_isolated_spike(active_times, active_values, off_intervals)
+            spike = find_short_spike(active_times, active_values, off_intervals)
         if spike is None:
+            return NO_CHANGE
+        # Patch D, anchor 3: a spike without confirmation evidence
+        # is no change.
+        if not has_confirmed_pre_onset(active_times, spike):
             return NO_CHANGE
         return 'spike_recovery', float(spike)
 
     _, kind, onset, end, shape, base, amplitude = model
+    # Patch D, anchor 4: gate the fitted change on confirmation
+    # evidence BEFORE any onset refinement.  Steps, boxes and pulses
+    # are gated on the raw onset; rises are gated on the later of the
+    # raw onset and the effective rise departure, the first time the
+    # fitted curve climbs clear of the baseline.
+    if kind in ('rise', 'two'):
+        rise_threshold = max(0.02, 2.0 * noise)
+        design = model_design(active_times, kind, onset, end, shape)
+        gate_onset = onset
+        for moment, basis_value in zip(active_times, design):
+            if amplitude * basis_value >= rise_threshold:
+                gate_onset = moment
+                break
+    else:
+        gate_onset = onset
+    if not has_confirmed_pre_onset(active_times, gate_onset):
+        return NO_CHANGE
     if kind in ('box', 'pulse'):
         split = bisect.bisect_left(active_times, onset)
-        if split >= 2 and median_of(cleaned[:split]) > base + 0.60 * amplitude:
+        if split >= 2 and mid_value(cleaned[:split]) > base + 0.60 * amplitude:
             return NO_CHANGE
     label_by_kind = {
         'step': 'step_stable',
@@ -2891,39 +3071,40 @@ def classify_vibration_series(timestamps, values):
     ):
         final_onset = onset
     else:
-        final_onset = refine_onset(active_times, cleaned, model, noise, off_intervals)
+        final_onset = settle_onset(active_times, cleaned, model, noise, off_intervals)
     if kind in ('rise', 'two'):
         # A rise that settles onto a plateau is a step, and a
         # two-stage rise starts at its first climb.  A sparse rise
         # may need a simpler linear hinge instead of the power curve.
-        settled = fit_settled_ramp(active_times, cleaned, noise)
+        settled = fit_level_ramp(active_times, cleaned, noise)
         if settled is not None:
             return 'step_stable', float(min(times[-1], max(times[0], settled[0])))
-        first_stage = find_first_settled_stage(active_times, cleaned, noise)
+        first_stage = find_first_plateau_stage(active_times, cleaned, noise)
         if first_stage is not None:
             final_onset = first_stage
         else:
-            final_onset = sparse_linear_onset(active_times, cleaned, model, noise, final_onset)
+            final_onset = sparse_hinge_onset(active_times, cleaned, model, noise, final_onset)
     if kind in ('step', 'box'):
-        final_onset = snap_onset_after_gap(active_times, final_onset, off_intervals)
+        final_onset = snap_onset_past_gap(active_times, final_onset, off_intervals)
     if kind in ('box', 'pulse'):
         # The fitted spike may sit on a level the series already
         # visits often.  A genuinely new high state has its own onset.
-        local = find_recurring_spike_onset(active_times, active_values, off_intervals)
+        local = find_novel_spike_onset(active_times, active_values, off_intervals)
         if local is not None:
             final_onset = local
     return label, float(min(times[-1], max(times[0], final_onset)))
 
 
 def main():
-    """Entry point: classify every ``*.in`` file in the input directory
-    and write the matching ``*.out`` file to the output directory.
+    """Entry point: classify every ``*.in`` file in the input
+    directory and write the matching ``*.out`` file to the output
+    directory.
 
     The directories come from the ``MAKEFUN_INPUT_DIR`` and
     ``MAKEFUN_OUTPUT_DIR`` environment variables (defaulting to
-    ``/input`` and ``/output``).  Each input file is a JSON object with
-    ``timestamps`` and ``values``; each output file is a JSON object
-    with ``label`` and ``onset_time``.
+    ``/input`` and ``/output``).  Each input file is a JSON object
+    with ``timestamps`` and ``values``; each output file is a JSON
+    object with ``label`` and ``onset_time``.
     """
     input_dir = os.environ.get('MAKEFUN_INPUT_DIR', '/input')
     output_dir = os.environ.get('MAKEFUN_OUTPUT_DIR', '/output')
@@ -2933,7 +3114,7 @@ def main():
             continue
         with open(os.path.join(input_dir, filename), encoding='utf-8') as source:
             data = json.load(source)
-        label, onset = classify_vibration_series(data['timestamps'], data['values'])
+        label, onset = classify_series(data['timestamps'], data['values'])
         with open(os.path.join(output_dir, filename[:-3] + '.out'), 'w', encoding='utf-8') as target:
             json.dump({'label': label, 'onset_time': onset}, target, allow_nan=False)
             target.write('\n')
